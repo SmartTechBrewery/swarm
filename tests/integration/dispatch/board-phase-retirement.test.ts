@@ -30,6 +30,14 @@ import { createMockPmWebhookJob } from '../../helpers/factories.js';
 import { truncateAll } from '../helpers/db.js';
 import { seedProject } from '../helpers/seed.js';
 
+/**
+ * Both columns are `uuid`, so a fixture must be one: a bare label makes the read
+ * throw, which retirement swallows by design (it fails open) — every assertion on
+ * a retirement then fails or, worse, passes vacuously.
+ */
+const OTHER_DISPATCH_ID = '00000000-0000-4000-8000-000000000909';
+const SESSION_ID = '00000000-0000-4000-8000-0000000005e5';
+
 const PROJECT_ID = 'proj-board-retirement';
 const REPO = 'jkwiecien/board-retirement-repo';
 const TASK_ID = '21';
@@ -140,7 +148,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 				projectId: PROJECT_ID,
 				taskId: TASK_ID,
 				keepPhase: 'planning',
-				excludeDispatchId: 'some-other-dispatch',
+				excludeDispatchId: OTHER_DISPATCH_ID,
 			});
 
 			expect(retired).toBe(1);
@@ -148,10 +156,13 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 				state: 'cancelled',
 				waitReason: null,
 			});
-			// Settled together with its dispatch, not left `deferred` with a retry due.
+			// Settled together with its dispatch, not left `deferred` with a retry due —
+			// and as an operator's stop (issue #1482), so it reads Canceled, not Failed.
 			expect(await getRunByIdFromDb(runId)).toMatchObject({
 				status: 'failed',
 				nextRetryAt: null,
+				cancellation: { source: 'board-move', requestedAt: expect.any(String) },
+				failureDiagnosis: null,
 			});
 			expect((await getRunByIdFromDb(runId))?.error).toContain('Planning');
 
@@ -175,7 +186,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 				projectId: PROJECT_ID,
 				taskId: TASK_ID,
 				keepPhase: 'planning',
-				excludeDispatchId: 'some-other-dispatch',
+				excludeDispatchId: OTHER_DISPATCH_ID,
 			});
 
 			// The reconciler's startup backfill re-dispatches deferred runs with no
@@ -199,13 +210,56 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 				projectId: PROJECT_ID,
 				taskId: TASK_ID,
 				keepPhase: undefined,
-				excludeDispatchId: 'some-other-dispatch',
+				excludeDispatchId: OTHER_DISPATCH_ID,
 			});
 
 			expect(retired).toBe(2);
 			expect(await getDispatchById(planning.id)).toMatchObject({ state: 'cancelled' });
 			expect(await getDispatchById(implementation.id)).toMatchObject({ state: 'cancelled' });
 			expect(await pendingJobIds()).toEqual([]);
+		});
+
+		// Issue #1482: closing the card (a column that starts no phase) leaves the
+		// queued run Canceled, with the retirement sentence as its reason.
+		it('settles a queued phase dropped by closing its card as a board-move cancellation', async () => {
+			const runId = await seedDeferredRun('implementation');
+			await seedWaiting({ dedupKey: 'd-impl', phase: 'implementation', runId });
+
+			await retireSupersededBoardPhases({
+				projectId: PROJECT_ID,
+				taskId: TASK_ID,
+				keepPhase: undefined,
+				excludeDispatchId: OTHER_DISPATCH_ID,
+			});
+
+			const run = await getRunByIdFromDb(runId);
+			expect(run).toMatchObject({
+				status: 'failed',
+				cancellation: { source: 'board-move' },
+			});
+			expect(run?.error).toBe(
+				'Retired — the board card moved to a status that starts no phase, so this queued Implementation phase is no longer what its column asks for.',
+			);
+		});
+
+		// A run that already settled itself keeps its own outcome — no origin is
+		// written over it, even though its dispatch was still waiting.
+		it('writes no cancellation over a run that already settled', async () => {
+			const runId = await seedDeferredRun('implementation');
+			await completeRun(runId, { status: 'completed', error: undefined, nextRetryAt: null });
+			await seedWaiting({ dedupKey: 'd-impl', phase: 'implementation', runId });
+
+			await retireSupersededBoardPhases({
+				projectId: PROJECT_ID,
+				taskId: TASK_ID,
+				keepPhase: undefined,
+				excludeDispatchId: OTHER_DISPATCH_ID,
+			});
+
+			expect(await getRunByIdFromDb(runId)).toMatchObject({
+				status: 'completed',
+				cancellation: null,
+			});
 		});
 
 		// Stopping a phase that is already executing stays Terminate's job.
@@ -223,7 +277,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 					projectId: PROJECT_ID,
 					taskId: TASK_ID,
 					keepPhase: 'planning',
-					excludeDispatchId: 'some-other-dispatch',
+					excludeDispatchId: OTHER_DISPATCH_ID,
 				}),
 			).toBe(0);
 			expect(await getDispatchById(executing.id)).toMatchObject({ state: 'leased' });
@@ -240,7 +294,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 					projectId: PROJECT_ID,
 					taskId: TASK_ID,
 					keepPhase: undefined,
-					excludeDispatchId: 'some-other-dispatch',
+					excludeDispatchId: OTHER_DISPATCH_ID,
 				}),
 			).toBe(0);
 			expect(await getDispatchById(review.id)).toMatchObject({ state: 'pending' });
@@ -263,19 +317,19 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 		// Unlike `failRunFromStatus`, the settle keeps the session and the recovery
 		// record, so a retired run that held a preserved session is still resumable.
 		it('keeps a retired run’s preserved session and recovery record', async () => {
-			const runId = await seedDeferredRun('implementation', 'session-abc');
+			const runId = await seedDeferredRun('implementation', SESSION_ID);
 			await seedWaiting({ dedupKey: 'd-impl', phase: 'implementation', runId });
 
 			await retireSupersededBoardPhases({
 				projectId: PROJECT_ID,
 				taskId: TASK_ID,
 				keepPhase: 'planning',
-				excludeDispatchId: 'some-other-dispatch',
+				excludeDispatchId: OTHER_DISPATCH_ID,
 			});
 
 			const run = await getRunByIdFromDb(runId);
-			expect(run).toMatchObject({ status: 'failed', agentSessionId: 'session-abc' });
-			expect(run?.recovery).toMatchObject({ state: 'preserved', agentSessionId: 'session-abc' });
+			expect(run).toMatchObject({ status: 'failed', agentSessionId: SESSION_ID });
+			expect(run?.recovery).toMatchObject({ state: 'preserved', agentSessionId: SESSION_ID });
 		});
 
 		// A dispatch whose trigger has not run yet is a queue hop, not a wait: it
@@ -294,7 +348,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 					projectId: PROJECT_ID,
 					taskId: TASK_ID,
 					keepPhase: undefined,
-					excludeDispatchId: 'some-other-dispatch',
+					excludeDispatchId: OTHER_DISPATCH_ID,
 				}),
 			).toBe(0);
 			expect(await getDispatchById(dispatch.id)).toMatchObject({ state: 'pending' });
@@ -336,7 +390,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 					projectId: PROJECT_ID,
 					taskId: TASK_ID,
 					keepPhase: 'planning',
-					excludeDispatchId: 'some-other-dispatch',
+					excludeDispatchId: OTHER_DISPATCH_ID,
 				}),
 			).toBe(1);
 			// The still-`running` row is settled with its dispatch, not skipped.
@@ -402,7 +456,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 					projectId: PROJECT_ID,
 					taskId: TASK_ID,
 					keepPhase: 'planning',
-					excludeDispatchId: 'some-other-dispatch',
+					excludeDispatchId: OTHER_DISPATCH_ID,
 				}),
 			).toBe(0);
 			expect(await getDispatchById(sibling.id)).toMatchObject({ state: 'pending' });

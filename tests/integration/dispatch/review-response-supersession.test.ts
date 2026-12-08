@@ -160,7 +160,13 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE || !process.env.SWARM_TEST_
 			const retired = await getDispatchById(older.id);
 			expect(retired).toMatchObject({ state: 'cancelled', waitReason: null });
 			expect(retired?.lastError).toContain('Superseded');
-			expect(await getRunByIdFromDb(runId)).toMatchObject({ status: 'failed', nextRetryAt: null });
+			// SWARM's own bookkeeping rather than an operator's stop (issue #1482): no
+			// cancellation origin, so its outcome is unchanged.
+			expect(await getRunByIdFromDb(runId)).toMatchObject({
+				status: 'failed',
+				nextRetryAt: null,
+				cancellation: null,
+			});
 			expect(await pendingJobIds()).not.toContain(wakeJobId(older));
 			// Nothing may bring the retired response back: not the reconciler's
 			// backfill, and not a wake-up that survived anyway.

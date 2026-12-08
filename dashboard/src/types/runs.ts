@@ -40,10 +40,12 @@ export type RunPhaseFilter = z.infer<typeof runPhaseFilterSchema>;
  * A cancellation's recorded origin: at minimum distinguishes the supported
  * dashboard/API termination action from an unknown/external marker (which has
  * no record at all — see `RunRow.cancellation`). `board-backlog` (issue #1451)
- * is the same Terminate made because the run's board card was moved to Backlog.
+ * is the same Terminate made because the run's board card was moved to Backlog;
+ * `board-move` (issue #1482) is a *queued* board-driven phase retired because its
+ * card left the column that asked for it.
  */
 export const cancellationOriginSchema = z.object({
-	source: z.enum(['dashboard', 'api', 'board-backlog']),
+	source: z.enum(['dashboard', 'api', 'board-backlog', 'board-move']),
 	actor: z.string().optional(),
 	requestedAt: z.string(),
 	requestId: z.string().optional(),

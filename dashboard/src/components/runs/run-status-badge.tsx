@@ -20,8 +20,9 @@ interface RunStatusBadgeProps extends ComponentProps<'span'> {
 	timedOut?: boolean;
 	/**
 	 * The run has a recorded cancellation origin (`run.cancellation`): an operator
-	 * stopped it on purpose — dashboard/API Terminate, or its board card moved to
-	 * Backlog (issue #1453) — so it reads **Canceled**, not **Failed**. Only takes
+	 * stopped it on purpose — dashboard/API Terminate, its board card moved to
+	 * Backlog (issue #1453), or its queued phase retired by a board move (issue
+	 * #1482) — so it reads **Canceled**, not **Failed**. Only takes
 	 * effect with `status === 'failed'`, the status a cancellation settles as.
 	 */
 	cancelled?: boolean;

@@ -78,6 +78,7 @@ import { runLogs, runs } from '../../../src/db/schema/runs.js';
 import type { SwarmUser } from '../../../src/identity/schema.js';
 import type { Worker } from '../../../src/identity/worker.js';
 import { registerWorker } from '../../../src/identity/worker-service.js';
+import type { CancellationOrigin } from '../../../src/queue/cancellation.js';
 import type { SwarmJob } from '../../../src/queue/jobs.js';
 import {
 	abandonedReviewDiagnosis,
@@ -2645,6 +2646,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 			status: string;
 			startedAt?: Date;
 			completedAt?: Date | null;
+			cancellation?: CancellationOrigin;
 		}): Promise<string> {
 			const rows = await getDb()
 				.insert(runs)
@@ -2656,6 +2658,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 					status: values.status,
 					startedAt: values.startedAt ?? BEFORE,
 					completedAt: values.completedAt ?? null,
+					cancellation: values.cancellation,
 				})
 				.returning({ id: runs.id });
 			return rows[0].id;
@@ -2718,6 +2721,29 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 				deferred: 1,
 			});
 		});
+
+		// Issue #1482: an operator's stop is not a failure — counted apart, not listed.
+		it('counts a canceled run as cancelled and leaves it out of the failed list', async () => {
+			const failed = await seedRun({ status: 'failed', completedAt: AFTER });
+			await seedRun({
+				status: 'failed',
+				completedAt: AFTER,
+				cancellation: { source: 'board-move', requestedAt: AFTER.toISOString() },
+			});
+			await seedRun({
+				status: 'failed',
+				completedAt: AFTER,
+				cancellation: { source: 'dashboard', requestedAt: AFTER.toISOString() },
+			});
+
+			expect(
+				(await listSnapshotRunsForProject(PROJECT_ID, CUTOFF, 10)).map((run) => run.id),
+			).toEqual([failed]);
+			expect(await countRunsSettledSinceByStatus(PROJECT_ID, CUTOFF)).toEqual({
+				failed: 1,
+				cancelled: 2,
+			});
+		});
 	});
 
 	describe('period statistics (issue #1345)', () => {
@@ -2738,6 +2764,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 			startedAt?: Date;
 			completedAt?: Date | null;
 			reviewMergeOutcome?: string;
+			cancellation?: CancellationOrigin;
 		}): Promise<void> {
 			await getDb()
 				.insert(runs)
@@ -2752,6 +2779,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 					startedAt: values.startedAt ?? INSIDE,
 					completedAt: values.completedAt ?? null,
 					reviewMergeOutcome: values.reviewMergeOutcome,
+					cancellation: values.cancellation,
 				});
 		}
 
@@ -2776,6 +2804,21 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 			expect(await countRunsByStatusAndPhase(PROJECT_ID, RANGE)).toEqual({
 				byStatus: { completed: 2, failed: 1, running: 1, deferred: 1 },
 				byPhase: { planning: 1, implementation: 2, review: 2 },
+			});
+		});
+
+		// Issue #1482: a queued phase a board move retired is canceled, not failed.
+		it('counts a canceled run as cancelled rather than failed', async () => {
+			await seedRun({ phase: 'implementation', status: 'failed' });
+			await seedRun({
+				phase: 'implementation',
+				status: 'failed',
+				cancellation: { source: 'board-move', requestedAt: INSIDE.toISOString() },
+			});
+
+			expect(await countRunsByStatusAndPhase(PROJECT_ID, RANGE)).toEqual({
+				byStatus: { failed: 1, cancelled: 1 },
+				byPhase: { implementation: 2 },
 			});
 		});
 

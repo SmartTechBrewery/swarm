@@ -446,8 +446,11 @@ export const runs = pgTable(
 		/**
 		 * This run's recorded cancellation origin (issue #308), mirroring
 		 * `CancellationOrigin` (`src/queue/cancellation.ts`). Nullable: only a
-		 * `failed` run whose cancellation was requested through the supported
-		 * dashboard/API `terminate` action has one — a marker-only (external/
+		 * `failed` run an operator stopped on purpose has one — the dashboard/API
+		 * `terminate` action, a board move to Backlog (issue #1451), or a queued
+		 * board-driven phase a board move retired (`board-move`, issue #1482). Its
+		 * presence is what makes a `failed` run read **Canceled** and count as
+		 * `cancelled` rather than as a failure — a marker-only (external/
 		 * unknown) cancellation, a run never cancelled, and every pre-existing row
 		 * leave it null. Cleared on a retry alongside the other terminal-outcome
 		 * columns ({@link resetRunToRunning}) so a re-run never inherits a stale

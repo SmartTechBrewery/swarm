@@ -1534,6 +1534,24 @@ describe('RunDetailHeader for a cancelled run (issue #1453)', () => {
 		expect(screen.getByText(/Cancelled because its board card was moved to Backlog/)).toBeDefined();
 	});
 
+	it('shows "Canceled" for a queued phase a board move retired, keeping its reason (issue #1482)', () => {
+		const reason =
+			'Retired — the board card moved to a status that starts no phase, so this queued Implementation phase is no longer what its column asks for.';
+		renderHeader(
+			makeReviewRun({
+				status: 'failed',
+				phase: 'implementation',
+				error: reason,
+				cancellation: { source: 'board-move', requestedAt: '2026-12-08T10:04:00.000Z' },
+			}),
+		);
+
+		expect(screen.getByText('Canceled')).toBeDefined();
+		expect(screen.queryByText('Failed')).toBeNull();
+		expect(screen.getByText(reason)).toBeDefined();
+		expect(screen.getByText(/left the column that asked for it/)).toBeDefined();
+	});
+
 	it('keeps "Failed" for a failed run with no recorded origin', () => {
 		renderHeader(makeReviewRun({ status: 'failed', phase: 'implementation', error: 'boom' }));
 

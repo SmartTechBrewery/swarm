@@ -1807,10 +1807,11 @@ attempt for a run when all of these hold:
 - nothing else picked up its task or pull request: no other dispatch is waiting
   or running for them, and no newer run was started on them. Resolve problem's
   own dispatches and runs do not count;
-- nobody cancelled the run. A run terminated from the dashboard or the API, or
-  stopped because its card was moved to Backlog, records that origin
-  (`runs.cancellation`) and is never attempted, at any age, by either leg
-  (issue #1453). Restarting it is that person's call;
+- nobody cancelled the run. A run terminated from the dashboard or the API,
+  stopped because its card was moved to Backlog, or still queued when a board
+  move retired it (issue #1482), records that origin (`runs.cancellation`) and is
+  never attempted, at any age, by either leg (issue #1453). Restarting it is that
+  person's call;
 - the run is not a deliberate hand-off SWARM wrote to a person — *Approved head
   needs the operator* (an approved pull request whose checks stayed red after its
   re-runs), *CI fix abandoned* (the Respond-to-CI attempt cap) or *One check is

@@ -12,7 +12,9 @@
  *
  * {@link retireSupersededBoardPhases} is the missing half: when a board move is
  * evaluated, whatever board-driven phase an *earlier* move left **waiting** is
- * cancelled, and its `deferred` run row is settled in the same transaction. It
+ * cancelled, and its `deferred` run row is settled in the same transaction —
+ * with the cancellation origin `board-move` (issue #1482), so the run reads
+ * **Canceled** rather than **Failed**: the operator dropped that work. It
  * composes existing pieces only — a read, a transactional settle, and the
  * best-effort wake-up removal every cancel path already does — so it is a
  * *sequence*, not a new lifecycle, which is why it lives under `src/dispatch/`
@@ -118,7 +120,13 @@ export async function retireSupersededBoardPhases(input: RetireBoardPhasesInput)
 
 		const retired: { id: string; phase: string | null; runId: string | null }[] = [];
 		for (const row of stale) {
-			const settled = await retireWaitingDispatch(row.id, retirementReason(row.phase, keepPhase));
+			// Recorded as an operator's stop (issue #1482): the card left the column
+			// that asked for this phase, so the run reads Canceled, not Failed, and the
+			// sentence above stays its reason.
+			const settled = await retireWaitingDispatch(row.id, retirementReason(row.phase, keepPhase), {
+				source: 'board-move',
+				requestedAt: new Date().toISOString(),
+			});
 			// `null` means a worker claimed it between the read and the conditional
 			// cancel — it is executing now, and stopping it is Terminate's job (which
 			// a move to Backlog asks for itself: `terminateRunningBoardPhases`).

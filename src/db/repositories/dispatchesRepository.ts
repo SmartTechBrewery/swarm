@@ -34,6 +34,7 @@ import type { AgentCli } from '../../harness/agent-cli.js';
 import { effectiveCapabilities } from '../../identity/worker.js';
 import { isSessionLive } from '../../identity/worker-session.js';
 import { BOARD_DRIVEN_PHASES } from '../../pm/pipeline.js';
+import type { CancellationOrigin } from '../../queue/cancellation.js';
 import type { SwarmJob } from '../../queue/jobs.js';
 import type { TriggerPhase } from '../../triggers/types.js';
 import { getDb } from '../client.js';
@@ -1047,12 +1048,19 @@ export async function cancelWaitingDispatch(
  * worker claimed in the meantime simply loses the update and survives, and the
  * caller is told by the `null` return.
  *
- * Three things are deliberately *not* written on the run. `agentSessionId` and
+ * `cancellation` is the caller's to give (issue #1482). A board move is an
+ * operator stopping that work on purpose — the queued twin of the running phase
+ * a move to Backlog terminates with origin `board-backlog` — so the board
+ * retirement passes `board-move` and the run reads **Canceled**, not **Failed**,
+ * everywhere a recorded origin is honoured (the dashboard badge, `swarm run`,
+ * the status counts, Resolve problem). Review-response supersession passes none:
+ * a newer review superseding an older one is SWARM's own bookkeeping rather than
+ * an operator's stop, so its run keeps the plain `failed` outcome it always had.
+ *
+ * Two things are deliberately *not* written on the run. `agentSessionId` and
  * `recovery` are left as they are — unlike {@link failRunFromStatus}, which nulls
  * the session — so a `retry-scheduled` board dispatch that held a preserved
- * session stays resumable. `cancellation` is left unset because its origin
- * vocabulary describes an operator acting through the dashboard or API, and this
- * is SWARM's own bookkeeping. And no `failureDiagnosis` is recorded: no known
+ * session stays resumable. And no `failureDiagnosis` is recorded: no known
  * failure condition describes "the card asks for something else now" or "a newer
  * review is waiting", and the reason string already says it — the
  * automation-label gate settles without one for the same reason.
@@ -1060,6 +1068,7 @@ export async function cancelWaitingDispatch(
 export async function retireWaitingDispatch(
 	id: string,
 	reason: string,
+	cancellation?: CancellationOrigin,
 ): Promise<{ dispatch: DispatchRow; runSettled: boolean } | null> {
 	const db = getDb();
 	return await db.transaction(async (tx) => {
@@ -1087,6 +1096,7 @@ export async function retireWaitingDispatch(
 				error: reason,
 				nextRetryAt: null,
 				completedAt: now,
+				...(cancellation ? { cancellation } : {}),
 			})
 			.where(and(eq(runs.id, dispatch.runId), inArray(runs.status, [...UNSETTLED_RUN_STATUSES])))
 			.returning({ id: runs.id });

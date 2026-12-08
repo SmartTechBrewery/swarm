@@ -44,7 +44,8 @@ export function registerPipelineTools(server: McpServer, context: ToolContext): 
 			title: 'Pipeline snapshot',
 			description:
 				"Read-only. One project's pipeline state in one call: its runs still in progress " +
-				'(running, deferred, checkpointed) plus the runs that failed in the window, with ' +
+				'(running, deferred, checkpointed) plus the runs that failed in the window (a run an ' +
+				'operator canceled is not listed, only counted as `cancelled`), with ' +
 				'status, phase, task, repository, worker, age, continuation count, error and next ' +
 				'retry; every open dispatch with its state, phase, task/PR, wait reason, ' +
 				'availability and last error; and how many runs settled in the window by status. ' +

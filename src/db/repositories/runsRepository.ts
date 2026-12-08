@@ -2803,8 +2803,10 @@ export async function listTaskActivitySince(input: {
  * The run half of one project's pipeline snapshot (issue #1340): every run still
  * moving — `running`, `deferred`, `checkpointed` ({@link UNSETTLED_RUN_STATUSES}) —
  * plus every run that settled as `failed` at or after `failedSince`, newest start
- * first. A run that settled `completed` in the window is not listed; the snapshot
- * reports those as a count ({@link countRunsSettledSinceByStatus}).
+ * first. A run that settled `completed` in the window is not listed, and neither is
+ * a canceled one (a `failed` run with a recorded `cancellation`, issue #1482): an
+ * operator stopped it, so it is not a failure for a guard to look at. The snapshot
+ * reports both as counts ({@link countRunsSettledSinceByStatus}).
  *
  * Unlike {@link listRunsFromDb} a retry-pending run is listed even while a waiting
  * dispatch backs it: the snapshot reports runs and dispatches side by side, linked
@@ -2826,7 +2828,11 @@ export async function listSnapshotRunsForProject(
 				eq(runs.projectId, projectId),
 				or(
 					inArray(runs.status, [...UNSETTLED_RUN_STATUSES]),
-					and(eq(runs.status, 'failed'), gte(runs.completedAt, failedSince)),
+					and(
+						eq(runs.status, 'failed'),
+						isNull(runs.cancellation),
+						gte(runs.completedAt, failedSince),
+					),
 				),
 			),
 		)
@@ -2835,21 +2841,41 @@ export async function listSnapshotRunsForProject(
 }
 
 /**
+ * The status key a **canceled** run is counted under (issue #1482): a `failed` run
+ * carrying a recorded `cancellation` origin — Terminate, a board move to Backlog,
+ * or a queued board-driven phase retired by a board move. The row's own status
+ * stays `failed` (that is the status a cancellation settles as, and every reader
+ * keyed on it is unchanged); only the tallies tell it apart, so an operator's stop
+ * does not inflate the failure count. The dashboard's **Canceled** badge reads the
+ * same fact (`run.cancellation`).
+ */
+export const CANCELLED_RUN_STATUS_KEY = 'cancelled';
+
+/**
+ * A run's status as the tallies report it — `failed` with a cancellation reads
+ * {@link CANCELLED_RUN_STATUS_KEY}. The key is inlined as a literal rather than
+ * bound: the expression is both selected and grouped by, and two bound parameters
+ * would make Postgres see two different expressions.
+ */
+const reportedRunStatus = sql<string>`case when ${runs.status} = 'failed' and ${runs.cancellation} is not null then ${sql.raw(`'${CANCELLED_RUN_STATUS_KEY}'`)} else ${runs.status} end`;
+
+/**
  * How many of one project's runs settled at or after `since`, by the status they
  * settled in (issue #1340) — keyed on `completed_at`, which every settle writes
  * (`completed`, `failed`, and the retry-pending `deferred`/`checkpointed` alike) and
- * a retry clears, so a run is counted once, at its latest settle. A status no run
- * settled in is absent rather than zero.
+ * a retry clears, so a run is counted once, at its latest settle. A canceled run is
+ * counted as {@link CANCELLED_RUN_STATUS_KEY}, not `failed` (issue #1482). A status
+ * no run settled in is absent rather than zero.
  */
 export async function countRunsSettledSinceByStatus(
 	projectId: string,
 	since: Date,
 ): Promise<Record<string, number>> {
 	const rows = await getDb()
-		.select({ status: runs.status, total: count() })
+		.select({ status: reportedRunStatus, total: count() })
 		.from(runs)
 		.where(and(eq(runs.projectId, projectId), gte(runs.completedAt, since)))
-		.groupBy(runs.status);
+		.groupBy(reportedRunStatus);
 	return Object.fromEntries(rows.map((row) => [row.status, row.total]));
 }
 
@@ -2877,14 +2903,15 @@ export interface RunStatusAndPhaseCounts {
  * same rows. Keyed on `started_at` because every run has one and a retry never
  * moves it, so a run lands in exactly one period however often it settles.
  * Maintenance runs (`kind <> 'pipeline'`, issue #971) are not pipeline work and are
- * left out. A status or phase no run had is absent rather than zero.
+ * left out. A canceled run is counted as {@link CANCELLED_RUN_STATUS_KEY}, not
+ * `failed` (issue #1482). A status or phase no run had is absent rather than zero.
  */
 export async function countRunsByStatusAndPhase(
 	projectId: string,
 	range: RunStatsRange,
 ): Promise<RunStatusAndPhaseCounts> {
 	const rows = await getDb()
-		.select({ status: runs.status, phase: runs.phase, total: count() })
+		.select({ status: reportedRunStatus, phase: runs.phase, total: count() })
 		.from(runs)
 		.where(
 			and(
@@ -2894,7 +2921,7 @@ export async function countRunsByStatusAndPhase(
 				lt(runs.startedAt, range.until),
 			),
 		)
-		.groupBy(runs.status, runs.phase);
+		.groupBy(reportedRunStatus, runs.phase);
 	const byStatus: Record<string, number> = {};
 	const byPhase: Record<string, number> = {};
 	for (const row of rows) {

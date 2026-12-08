@@ -91,6 +91,8 @@ describe('retireSupersededReviewResponses', () => {
 		const reason = vi.mocked(retireWaitingDispatch).mock.calls[0][1];
 		expect(reason).toContain('Superseded');
 		expect(reason).toContain('Respond-to-review');
+		// SWARM's own bookkeeping, not an operator's stop (issue #1482): no origin.
+		expect(vi.mocked(retireWaitingDispatch).mock.calls[0][2]).toBeUndefined();
 		expect(vi.mocked(removePendingJobById).mock.calls.map(([id]) => id)).toEqual([
 			'dispatch_d-a_w2',
 			'dispatch_d-b_w5',

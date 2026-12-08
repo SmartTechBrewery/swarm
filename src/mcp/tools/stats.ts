@@ -33,7 +33,8 @@ export function registerStatsTools(server: McpServer, context: ToolContext): voi
 			description:
 				"Read-only. One project's counts for a period, as `{ runsByStatus, runsByPhase, " +
 				'mergedPrsByRepository, since, until }`: the pipeline runs started in the period by ' +
-				'the status each is in now and by phase, and how many distinct pull requests ' +
+				'the status each is in now (a run an operator canceled counts as `cancelled`, not ' +
+				'`failed`) and by phase, and how many distinct pull requests ' +
 				"SWARM's merge automation merged in it, per repository (keyed on the approving " +
 				'Review run completing in the period; a pull request merged by hand is not counted). ' +
 				'A status, phase or repository with nothing to count is absent. `until` defaults to now.',
