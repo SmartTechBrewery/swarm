@@ -95,11 +95,17 @@ export interface PipelineSnapshot {
 	projectId: string;
 	generatedAt: string;
 	windowHours: number;
-	/** Every unsettled run, plus every run that failed in the window; newest first. */
+	/**
+	 * Every unsettled run, plus every run that failed in the window; newest first. A
+	 * canceled run (issue #1482) is not a failure and is only counted.
+	 */
 	runs: SnapshotRun[];
 	/** Every open dispatch (waiting or executing), in dispatch-intent order. */
 	dispatches: SnapshotDispatch[];
-	/** Runs settled in the window, by status; a status with none is absent. */
+	/**
+	 * Runs settled in the window, by status — a canceled run as `cancelled`, not
+	 * `failed` (issue #1482); a status with none is absent.
+	 */
 	completedCounts: { since: string; byStatus: Record<string, number> };
 	/** Whether a list hit {@link PIPELINE_SNAPSHOT_ROW_LIMIT} and was cut. */
 	truncated: { runs: boolean; dispatches: boolean };

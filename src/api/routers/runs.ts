@@ -523,7 +523,11 @@ const PipelineStatsInputSchema = PipelineStatsInputFields.refine(
  * nothing to count. `since`/`until` are the period actually counted, as ISO 8601.
  */
 export interface PipelineStats {
-	/** Pipeline runs started in the period, by the status each is in now. */
+	/**
+	 * Pipeline runs started in the period, by the status each is in now. A canceled
+	 * run (`failed` with a recorded cancellation) is counted as `cancelled`, not
+	 * `failed` (issue #1482).
+	 */
 	runsByStatus: Record<string, number>;
 	/** The same runs, by phase. */
 	runsByPhase: Record<string, number>;

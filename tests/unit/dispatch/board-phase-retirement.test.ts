@@ -119,6 +119,19 @@ describe('retireSupersededBoardPhases', () => {
 		]);
 	});
 
+	// Issue #1482: the operator dropped that queued work, so its run is recorded as
+	// canceled by a board move — not left to read as a failure.
+	it('records each retirement as a board-move cancellation', async () => {
+		stage([row({ id: 'd-1' })]);
+
+		await retireSupersededBoardPhases({ ...INPUT, keepPhase: undefined });
+		expect(retireWaitingDispatch).toHaveBeenCalledWith(
+			'd-1',
+			expect.stringContaining('Retired — the board card moved to a status that starts no phase'),
+			{ source: 'board-move', requestedAt: expect.any(String) },
+		);
+	});
+
 	// The conditional cancel losing means a worker claimed the dispatch in between —
 	// it is executing now, so it is neither counted nor stripped of its wake-up.
 	it('counts out a row that was claimed between the read and the settle', async () => {

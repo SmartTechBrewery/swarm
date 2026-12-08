@@ -374,6 +374,12 @@ const RunRowSchema = z
 		nextRetryAt: z.string().nullish(),
 		kind: z.string().nullish(),
 		workerName: z.string().nullish(),
+		/**
+		 * The run's recorded cancellation origin, when an operator stopped it. Only
+		 * `source` is read; kept loose so an origin this build does not know yet
+		 * still marks the run canceled rather than failing the parse.
+		 */
+		cancellation: z.object({ source: z.string() }).passthrough().nullish(),
 	})
 	.passthrough();
 type RunRow = z.infer<typeof RunRowSchema>;
@@ -469,6 +475,15 @@ function requireRunId(subcommand: string, positionals: string[]): string | undef
 		return undefined;
 	}
 	return runId;
+}
+
+/**
+ * The outcome a run is shown with — its status, except that a `failed` run with a
+ * recorded cancellation origin reads `cancelled`, as the dashboard's **Canceled**
+ * badge does (issues #1453, #1482): an operator stopped it, nothing failed.
+ */
+export function displayRunStatus(row: Pick<RunRow, 'status' | 'cancellation'>): string {
+	return row.status === 'failed' && row.cancellation ? 'cancelled' : row.status;
 }
 
 /** What a run was about, in the order the dashboard's list names it. */
@@ -579,7 +594,14 @@ async function listRunsCommand(argv: string[]): Promise<number> {
 		return 0;
 	}
 	for (const row of result.data) {
-		const fields = [row.startedAt, row.status, row.phase, row.projectId, row.id, runSubject(row)];
+		const fields = [
+			row.startedAt,
+			displayRunStatus(row),
+			row.phase,
+			row.projectId,
+			row.id,
+			runSubject(row),
+		];
 		if (row.error) fields.push(headlineSummary(row.error));
 		out.info(fields.join('\t'));
 	}
@@ -618,7 +640,12 @@ function describeRun(run: RunDetail): string[] {
 			'phase',
 			run.kind && run.kind !== 'pipeline' ? `${run.phase} (machine maintenance)` : run.phase,
 		],
-		['status', run.status],
+		[
+			'status',
+			run.status === 'failed' && run.cancellation
+				? `${displayRunStatus(run)} (${run.cancellation.source})`
+				: run.status,
+		],
 		['started', run.startedAt],
 		['completed', run.completedAt],
 		['duration', run.durationMs == null ? null : formatDuration(run.durationMs)],

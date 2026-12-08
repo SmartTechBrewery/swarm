@@ -236,12 +236,17 @@ writes; recovering a run stays `reset` or the dashboard.
 
 - **`list`** — recent runs, newest first, one tab-separated line each: started,
   status, phase, project, run id, subject (work item, pull request or task), and
-  the first line of the run's headline. Filters: `--project <id>`, `--status`
+  the first line of the run's headline. A run an operator stopped on purpose —
+  Terminate, a move to Backlog, or a queued phase a board move retired — is
+  listed as `cancelled`, the dashboard's **Canceled** (issue #1482); `--status
+  failed` still matches it, because `failed` is the status it is stored as.
+  Filters: `--project <id>`, `--status`
   (`running`, `completed`, `failed`, `deferred`, `checkpointed`), `--phase` (the
   six pipeline phases, or `worker-update`), and `--since` — a window counted back
   from now (`30m`, `24h`, `7d`) or an ISO 8601 timestamp. `--limit` is 1–200
   (default 50); when more runs match, a footer names the next `--offset`.
-- **`show`** — one run's detail: project, phase, status, timing, the worker and
+- **`show`** — one run's detail: project, phase, status (`cancelled (<origin>)`
+  for a canceled run, e.g. `cancelled (board-move)`), timing, the worker and
   agent that ran it, its work item and pull request, the full **headline**, and
   the **cause** and **recovery** the dashboard's failure callout shows.
 - **`logs`** — the run's agent output in order (every page of it, with a warning

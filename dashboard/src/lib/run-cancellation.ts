@@ -28,11 +28,15 @@ export function normalizeRunError(error: string): string {
 	return error === LEGACY_USER_TERMINATION_MESSAGE ? RUN_CANCELLED_MESSAGE : error;
 }
 
-/** The sentence each recorded origin source reads as (issue #1451 added the board move). */
+/**
+ * The sentence each recorded origin source reads as (issue #1451 added the move to
+ * Backlog, issue #1482 the queued phase a board move retired).
+ */
 const CANCELLATION_SOURCE_COPY: Record<CancellationOrigin['source'], string> = {
 	dashboard: 'Cancelled via dashboard',
 	api: 'Cancelled via API',
 	'board-backlog': 'Cancelled because its board card was moved to Backlog',
+	'board-move': 'Cancelled while queued because its board card left the column that asked for it',
 };
 
 /**

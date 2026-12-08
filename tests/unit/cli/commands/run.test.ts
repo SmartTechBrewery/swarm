@@ -446,6 +446,24 @@ describe('run read subcommands (issue #1182)', () => {
 			expect(logged.join('\n')).not.toContain('next page');
 		});
 
+		it('lists a run an operator canceled as cancelled, not failed (issue #1482)', async () => {
+			answers['runs.list'] = {
+				data: [
+					row({
+						error: 'Retired — the board card moved to a status that starts no phase.',
+						cancellation: { source: 'board-move', requestedAt: '2026-10-29T10:05:00.000Z' },
+					}),
+				],
+				total: 1,
+			};
+
+			await expect(run(['list'])).resolves.toBe(0);
+
+			const fields = (logged.find((entry) => entry.includes(RUN_ID)) ?? '').split('\t');
+			expect(fields[1]).toBe('cancelled');
+			expect(fields.at(-1)).toContain('Retired — the board card moved');
+		});
+
 		it('names the next page when the total exceeds this one', async () => {
 			answers['runs.list'] = { data: [row()], total: 7 };
 
@@ -493,6 +511,30 @@ describe('run read subcommands (issue #1182)', () => {
 			expect(report).toContain('Retry the run.');
 			expect(report).toContain('studio-mac (Ada)');
 			expect(report).toContain('5m 0s');
+		});
+
+		it('shows a canceled run as cancelled with its origin, keeping its reason (issue #1482)', async () => {
+			const reason =
+				'Retired — the board card moved to a status that starts no phase, so this queued Implementation phase is no longer what its column asks for.';
+			answers['runs.getById'] = row({
+				error: reason,
+				cancellation: { source: 'board-move', requestedAt: '2026-10-29T10:05:00.000Z' },
+			});
+
+			await expect(run(['show', RUN_ID])).resolves.toBe(0);
+
+			const report = logged.join('\n');
+			expect(report).toMatch(/^status:\s+cancelled \(board-move\)$/m);
+			expect(report).not.toMatch(/^status:\s+failed$/m);
+			expect(report).toContain(reason);
+		});
+
+		it('keeps a failed run with no recorded origin as failed', async () => {
+			answers['runs.getById'] = row();
+
+			await expect(run(['show', RUN_ID])).resolves.toBe(0);
+
+			expect(logged.join('\n')).toMatch(/^status:\s+failed$/m);
 		});
 
 		it('passes the payload through with --json', async () => {

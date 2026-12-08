@@ -105,12 +105,17 @@ return removed
  * `board-backlog` (issue #1451) is the same Terminate request made because an
  * operator moved the run's board card to Backlog while its board-driven phase
  * was running (`terminateRunningBoardPhases`, `src/dispatch/board-phase-retirement.ts`).
+ * `board-move` (issue #1482) is the *waiting* counterpart: a board-driven phase
+ * still queued when its card left the column that asked for it (closed, Done,
+ * Backlog, another phase's column), retired by `retireSupersededBoardPhases`.
+ * It never goes through Redis — nothing is running to notify — and is written
+ * straight onto the settled run row by `retireWaitingDispatch`.
  * `actor` is only ever set when real caller identity was available at the API
  * boundary (there is no per-user auth today — see `terminate` in
  * `src/api/routers/runs.ts`), so it stays absent rather than guessed.
  */
 export const CancellationOriginSchema = z.object({
-	source: z.enum(['dashboard', 'api', 'board-backlog']),
+	source: z.enum(['dashboard', 'api', 'board-backlog', 'board-move']),
 	actor: z.string().optional(),
 	/** ISO 8601 timestamp of the request. */
 	requestedAt: z.string(),

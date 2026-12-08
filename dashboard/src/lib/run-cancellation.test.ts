@@ -56,6 +56,12 @@ describe('describeCancellationOrigin', () => {
 		).toBe('Cancelled because its board card was moved to Backlog');
 	});
 
+	it('formats the queued board-move retirement origin (issue #1482)', () => {
+		expect(
+			describeCancellationOrigin({ source: 'board-move', requestedAt: '2026-12-08T00:00:00.000Z' }),
+		).toBe('Cancelled while queued because its board card left the column that asked for it');
+	});
+
 	it('returns null for no origin (marker-only cancellation or legacy row)', () => {
 		expect(describeCancellationOrigin(null)).toBeNull();
 		expect(describeCancellationOrigin(undefined)).toBeNull();
