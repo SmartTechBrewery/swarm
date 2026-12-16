@@ -251,7 +251,11 @@ describe('runRespondToReviewPhase', () => {
 		expect(runArgs.cwd).toBe(deps.path);
 		expect(runArgs.args?.[0]).toContain(PULL_REQUEST_CONTEXT_FILENAME);
 		expect(runArgs.args?.[0]).toContain('review 4242');
-		expect(runArgs.env).toEqual({ GH_TOKEN: 'implementer-token' });
+		// …plus the task's deterministic resource name (issue #1484).
+		expect(runArgs.env).toEqual({
+			GH_TOKEN: 'implementer-token',
+			SWARM_RESOURCE_NAME: 'swarm-swarm-respond-21',
+		});
 
 		// Env is grafted into the worktree before the agent runs.
 		expect(deps.graft).toHaveBeenCalledWith(deps.project.repoRoot, deps.path);

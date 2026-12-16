@@ -15,10 +15,12 @@
  * Best-effort: a worker not connected here is skipped and its rows stay pending.
  */
 
+import { findProjectRepository } from '../config/project-repository.js';
 import {
 	listPendingCheckoutDiscards,
 	settleCheckoutDiscard,
 } from '../db/repositories/checkoutDiscardsRepository.js';
+import { findProjectRecordByIdFromDb } from '../db/repositories/projectsRepository.js';
 import { getRunByIdFromDb } from '../db/repositories/runsRepository.js';
 import { describeError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
@@ -36,6 +38,12 @@ export interface CheckoutDiscardDispatchDeps {
 	/** The run's current preserved worker, or `null` — `undefined` when the run is gone. */
 	preservedWorkerOf: (runId: string) => Promise<string | null | undefined>;
 	send: (workerId: string, frame: ControlPlaneMessage) => boolean;
+	/**
+	 * `repository`'s declared `worktreeCleanupCommand` in `projectId` (issue #1484), or
+	 * `undefined` when it declares none, or the project or repository is gone — the
+	 * discard then removes the checkout without running anything, exactly as before.
+	 */
+	cleanupCommandOf: (projectId: string, repository: string) => Promise<string | undefined>;
 }
 
 function defaultDeps(): CheckoutDiscardDispatchDeps {
@@ -47,6 +55,10 @@ function defaultDeps(): CheckoutDiscardDispatchDeps {
 			return run ? (run.recovery?.preservedWorkerId ?? null) : undefined;
 		},
 		send: sendToWorker,
+		cleanupCommandOf: async (projectId, repository) => {
+			const record = await findProjectRecordByIdFromDb(projectId);
+			return record ? findProjectRepository(record, repository)?.worktreeCleanupCommand : undefined;
+		},
 	};
 }
 
@@ -77,6 +89,10 @@ export async function pushPendingCheckoutDiscards(
 			});
 			continue;
 		}
+		// Resolved at push time rather than recorded on the row at reset time, like the
+		// rest of what the frame is built from: the machine may reconnect days later, and
+		// it releases with the command the repository declares then.
+		const cleanupCommand = await deps.cleanupCommandOf(request.projectId, request.repository);
 		const delivered = deps.send(workerId, {
 			type: 'checkout-discard',
 			requestId: request.id,
@@ -85,6 +101,7 @@ export async function pushPendingCheckoutDiscards(
 			repository: request.repository,
 			taskId: request.taskId,
 			worktreeRoot: request.worktreeRoot,
+			...(cleanupCommand ? { worktreeCleanupCommand: cleanupCommand } : {}),
 		});
 		if (!delivered) {
 			logger.info('checkout discard: the worker is not connected here — leaving it pending', {

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorktreeSweep, WorktreeSweepProject } from '@/transport/protocol.js';
 import {
 	createWorktreeSweepHandler,
+	sweepProjectConfig,
 	WORKTREE_SWEEP_REPORT_PATH,
 	type WorktreeSweepHandlerOptions,
 	type WorktreeSweepReport,
@@ -98,6 +99,7 @@ function harness(overrides: Partial<WorktreeSweepHandlerOptions> = {}): Harness 
 	const logger = silentLogger();
 	const handle = createWorktreeSweepHandler({
 		repoRoots: ['/home/ada/swarm'],
+		checkouts: [{ repoRoot: '/home/ada/swarm', repository: 'SmartTechBrewery/swarm' }],
 		controlPlaneUrl: 'https://swarm.example',
 		workerCredential: 'worker-credential',
 		shutdownSignal: shutdownSignal.signal,
@@ -468,5 +470,62 @@ describe('createWorktreeSweepHandler — a running sweep is a live owner', () =>
 		await settle();
 
 		expect([...h.inFlight]).toEqual([]);
+	});
+});
+
+// Issue #1484: the frame names no repository and every root is swept, so each declared
+// command must run only under the checkout of the repository that declared it.
+describe('sweepProjectConfig — the cleanup command a sweep runs', () => {
+	const CHECKOUTS = [
+		{ repoRoot: '/home/ada/swarm', repository: 'SmartTechBrewery/swarm' },
+		{ repoRoot: '/home/ada/api', repository: 'SmartTechBrewery/api' },
+	];
+	const WITH_COMMANDS: WorktreeSweepProject = {
+		...PROJECT,
+		worktreeCleanupCommands: [
+			{ repository: 'SmartTechBrewery/swarm', command: 'npm run test:db:down' },
+			{ repository: 'SmartTechBrewery/api', command: 'make down' },
+		],
+	};
+
+	it('gives each root the command of the repository it is a checkout of', () => {
+		expect(sweepProjectConfig(WITH_COMMANDS, '/home/ada/swarm', CHECKOUTS)).toMatchObject({
+			id: 'swarm',
+			repoRoot: '/home/ada/swarm',
+			worktreeRoot: '.swarm-workspaces',
+			worktreeCleanupCommand: 'npm run test:db:down',
+		});
+		expect(sweepProjectConfig(WITH_COMMANDS, '/home/ada/api', CHECKOUTS)).toMatchObject({
+			worktreeCleanupCommand: 'make down',
+		});
+	});
+
+	it('runs nothing under a root no declaring repository maps to', () => {
+		const project = sweepProjectConfig(
+			{
+				...PROJECT,
+				worktreeCleanupCommands: [{ repository: 'SmartTechBrewery/api', command: 'make down' }],
+			},
+			'/home/ada/swarm',
+			CHECKOUTS,
+		);
+		expect(project).not.toHaveProperty('worktreeCleanupCommand');
+	});
+
+	it('runs nothing when the project declares no command', () => {
+		expect(sweepProjectConfig(PROJECT, '/home/ada/swarm', CHECKOUTS)).toEqual({
+			id: 'swarm',
+			repoRoot: '/home/ada/swarm',
+			worktreeRoot: '.swarm-workspaces',
+		});
+	});
+
+	// The one-checkout daemon whose `origin` names nothing serves every repository,
+	// exactly as `selectCheckout` routes its assignments.
+	it('uses the command for the sole unidentified checkout an assignment would run under', () => {
+		const project = sweepProjectConfig(WITH_COMMANDS, '/home/ada/only', [
+			{ repoRoot: '/home/ada/only' },
+		]);
+		expect(project).toMatchObject({ worktreeCleanupCommand: 'npm run test:db:down' });
 	});
 });

@@ -283,7 +283,11 @@ describe('runImplementationPhase', () => {
 		expect(runArgs.cli).toBe('claude');
 		expect(runArgs.cwd).toBe(WORKTREE_PATH);
 		expect(runArgs.args?.[0]).toContain('Add implementation phase');
-		expect(runArgs.env).toEqual({ GH_TOKEN: 'implementer-token' });
+		// …plus the task's deterministic resource name (issue #1484).
+		expect(runArgs.env).toEqual({
+			GH_TOKEN: 'implementer-token',
+			SWARM_RESOURCE_NAME: 'swarm-swarm-19',
+		});
 
 		// Env is grafted into the worktree before the agent runs.
 		expect(deps.graft).toHaveBeenCalledWith(deps.project.repoRoot, WORKTREE_PATH);

@@ -32,6 +32,7 @@ import {
 	type LivenessDecision,
 	type ReclaimDecision,
 } from '../worktree/reclaim.js';
+import { runWorktreeCleanupCommand } from '../worktree/task-resources.js';
 import { storeBackedWorktreeRuntime, type WorktreeRuntime } from '../worktree/worktree-runtime.js';
 
 const execFileAsync = promisify(execFile);
@@ -258,7 +259,31 @@ export class GitWorktreeManager {
 	}
 
 	async preserve(taskId: string, runId?: string): Promise<void> {
+		// The run is over even though its checkout stays — a deferred, timed-out or
+		// cancelled run keeps it for a later attempt — so what the agent created
+		// outside the checkout is released now rather than left running until then
+		// (issue #1484). A later attempt recreates what it needs under the same name.
+		await this.releaseTaskResources(taskId, 'run ended, checkout preserved');
 		await this.runtime.preserve(this.project.id, taskId, runId);
+	}
+
+	/**
+	 * Run the repository's declared `worktreeCleanupCommand` in the task's checkout
+	 * (issue #1484, `../worktree/task-resources.ts`). Read off this manager's project,
+	 * which a DB-free worker's fleet sweep and discard build from their control frames
+	 * — the frames carry the command for exactly that reason
+	 * (`../transport/{worktree-sweep,checkout-discard}.ts`). A no-op when the repository
+	 * declares none or the checkout is not on disk — the command runs *in* it, and a
+	 * project's scripts are not guaranteed to exist anywhere else. Never throws:
+	 * {@link runWorktreeCleanupCommand} logs and bounds every failure, so releasing
+	 * resources can never fail the phase or block the removal it precedes.
+	 */
+	async releaseTaskResources(taskId: string, reason: string): Promise<void> {
+		const command = this.project.worktreeCleanupCommand;
+		if (!command) return;
+		const path = this.worktreePath(taskId);
+		if (!existsSync(path)) return;
+		await runWorktreeCleanupCommand({ command, project: this.project, taskId, cwd: path, reason });
 	}
 
 	async evaluateReclaim(
@@ -475,7 +500,7 @@ export class GitWorktreeManager {
 		} else {
 			logger.info('worktree collision: reclaiming safe stale checkout', { taskId, path });
 		}
-		await this.removeWorktreeCheckout(path);
+		await this.removeWorktreeCheckout(taskId, path, 'stale checkout reclaimed');
 		return branch;
 	}
 
@@ -951,7 +976,7 @@ export class GitWorktreeManager {
 			return;
 		}
 		logger.debug('Removing worktree', { taskId, path });
-		await this.removeWorktreeCheckout(path);
+		await this.removeWorktreeCheckout(taskId, path, 'checkout removed');
 		await this.runtime.clearPreservation(this.project.id, taskId);
 	}
 
@@ -964,8 +989,19 @@ export class GitWorktreeManager {
 	 * `--force` because the agent's uncommitted scratch or a running process's open
 	 * files would otherwise block removal; the reclaim gate has already verified
 	 * there is nothing worth keeping.
+	 *
+	 * The one funnel every checkout removal passes through, so it is also where the
+	 * repository's cleanup command runs first (issue #1484): whatever removes a
+	 * checkout — a finished phase, a reclaim, a retention or abandoned sweep, a
+	 * discard — releases what the run created outside it while the command still has
+	 * a checkout to run in.
 	 */
-	private async removeWorktreeCheckout(path: string): Promise<void> {
+	private async removeWorktreeCheckout(
+		taskId: string,
+		path: string,
+		reason: string,
+	): Promise<void> {
+		await this.releaseTaskResources(taskId, reason);
 		await this.git(['worktree', 'remove', '--force', path]);
 	}
 

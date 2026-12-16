@@ -107,6 +107,7 @@ import {
 } from '@/scm/swarm-origin.js';
 import { GitWorktreeManager, type WorktreeHandle } from '@/worker/git-worktree-manager.js';
 import { graftEnvironment } from '@/worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 
 export { PLANNED_LABEL, SPLIT_CHILD_LABEL } from '@/pipeline/preplan.js';
 // The static planning prompt and the hand-off filenames it names now live in
@@ -2672,6 +2673,7 @@ export async function runPlanningPhase(
 			logContext: { taskId, phase: 'planning', workItemId: workItem.id },
 			timeoutMs,
 			signal,
+			env: taskResourceEnv(project, taskId),
 		});
 
 		if (agentRunFailed(agent)) {

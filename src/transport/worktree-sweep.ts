@@ -59,6 +59,7 @@ import {
 	type WorktreeSweep,
 	type WorktreeSweepProject,
 } from './protocol.js';
+import { selectCheckout, type WorkerCheckout } from './worker-checkouts.js';
 
 /** The route this daemon reports to. */
 export const WORKTREE_SWEEP_REPORT_PATH = '/worker/delivery/worktree-sweep-report';
@@ -87,6 +88,13 @@ export interface WorktreeSweepHandlerOptions {
 	 * before.
 	 */
 	repoRoots: readonly string[];
+	/**
+	 * Which repository each of those roots is a checkout of (`./worker-checkouts.ts`),
+	 * so a project entry's per-repository `worktreeCleanupCommands` (issue #1484) run
+	 * only under the root an assignment for that repository would use — never one
+	 * repository's script in another's tree.
+	 */
+	checkouts: readonly WorkerCheckout[];
 	/** Base URL of the control-plane delivery API — where the report goes. */
 	controlPlaneUrl: string;
 	/** Raw registered-worker credential: the only thing that names the reporting worker. */
@@ -400,21 +408,18 @@ function sweepOwnerId(): string {
  * `worktree-sweep` frame deliberately carries no repository, board mapping or
  * credential reference — a machine tidying its own directories needs none, and
  * sending them would hand a daemon configuration it has no business holding — so
- * this is asserted rather than parsed. The one consequence worth knowing: with no
- * `baseBranch` to fall back on, the *unpushed-work* record of a checkout whose
- * branch was never pushed at all fails closed and reads `true`, which is both the
- * safe direction and, for a branch with no remote, the right answer.
+ * this is asserted rather than parsed ({@link sweepProjectConfig}). The one
+ * consequence worth knowing: with no `baseBranch` to fall back on, the
+ * *unpushed-work* record of a checkout whose branch was never pushed at all fails
+ * closed and reads `true`, which is both the safe direction and, for a branch with no
+ * remote, the right answer.
  */
 function sweepProject(
 	options: WorktreeSweepHandlerOptions,
 	entry: WorktreeSweepProject,
 	repoRoot: string,
 ): Promise<SweepAbandonedWorktreesResult> {
-	const project = {
-		id: entry.projectId,
-		repoRoot,
-		worktreeRoot: entry.worktreeRoot,
-	} as unknown as ProjectConfig;
+	const project = sweepProjectConfig(entry, repoRoot, options.checkouts);
 	return sweepAbandonedWorktrees(project, {
 		worktrees: new GitWorktreeManager(
 			project,
@@ -427,6 +432,31 @@ function sweepProject(
 		),
 		abandonedAfterDays: entry.abandonedAfterDays,
 	});
+}
+
+/**
+ * The project value a sweep of `entry` under `repoRoot` hands `GitWorktreeManager`:
+ * the three fields a sweep reads, plus — when one of the entry's repositories declares
+ * a `worktreeCleanupCommand` and `repoRoot` is the checkout an assignment for that
+ * repository would run under ({@link selectCheckout}) — that command, so removing an
+ * abandoned checkout first releases what its run created outside it (issue #1484).
+ * A root no declaring repository maps to gets no command: running another
+ * repository's script in it would at best fail and at worst release the wrong thing.
+ */
+export function sweepProjectConfig(
+	entry: WorktreeSweepProject,
+	repoRoot: string,
+	checkouts: readonly WorkerCheckout[],
+): ProjectConfig {
+	const command = entry.worktreeCleanupCommands?.find(
+		({ repository }) => selectCheckout(checkouts, repository)?.repoRoot === repoRoot,
+	)?.command;
+	return {
+		id: entry.projectId,
+		repoRoot,
+		worktreeRoot: entry.worktreeRoot,
+		...(command ? { worktreeCleanupCommand: command } : {}),
+	} as unknown as ProjectConfig;
 }
 
 /**

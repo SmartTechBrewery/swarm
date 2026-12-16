@@ -22,7 +22,7 @@
  */
 
 import { PROJECT_DEFAULTS } from '../config/schema.js';
-import { findProjectByIdFromDb } from '../db/repositories/projectsRepository.js';
+import { findProjectRecordByIdFromDb } from '../db/repositories/projectsRepository.js';
 import { listEnrollmentsForWorker } from '../db/repositories/workerEnrollmentsRepository.js';
 import { getWorker } from '../identity/worker-service.js';
 import { describeError } from '../lib/errors.js';
@@ -49,13 +49,19 @@ import { sendToWorker } from './worker-connections.js';
  * A project whose row has since been deleted is skipped with a log line rather than
  * defaulted: nothing here knows what `worktreeRoot` that project used, and guessing
  * one would name a directory on somebody's machine.
+ *
+ * The whole record is read rather than the default-repository view, because each of
+ * the project's repositories may declare its own `worktreeCleanupCommand` (issue
+ * #1484) and the machine sweeps every checkout root it holds: the entry carries one
+ * command per repository that declares one, and the machine matches each to the root
+ * an assignment for that repository would run under.
  */
 async function sweepableProjectsFor(workerId: string): Promise<WorktreeSweepProject[]> {
 	const enrollments = await listEnrollmentsForWorker(workerId);
 	const entries: WorktreeSweepProject[] = [];
 	for (const enrollment of enrollments) {
 		if (enrollment.status !== 'active') continue;
-		const project = await findProjectByIdFromDb(enrollment.projectId);
+		const project = await findProjectRecordByIdFromDb(enrollment.projectId);
 		if (!project) {
 			logger.warn('worktree sweep: skipping an enrollment whose project no longer exists', {
 				workerId,
@@ -63,11 +69,17 @@ async function sweepableProjectsFor(workerId: string): Promise<WorktreeSweepProj
 			});
 			continue;
 		}
+		const cleanupCommands = project.repositories.flatMap((entry) =>
+			entry.worktreeCleanupCommand
+				? [{ repository: entry.repo, command: entry.worktreeCleanupCommand }]
+				: [],
+		);
 		entries.push({
 			projectId: project.id,
 			worktreeRoot: project.worktreeRoot,
 			abandonedAfterDays:
 				project.worktreeRetention?.abandonedAfterDays ?? PROJECT_DEFAULTS.abandonedAfterDays,
+			...(cleanupCommands.length > 0 ? { worktreeCleanupCommands: cleanupCommands } : {}),
 		});
 	}
 	return entries;

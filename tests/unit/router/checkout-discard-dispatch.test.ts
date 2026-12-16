@@ -43,6 +43,7 @@ function deps(overrides: Partial<CheckoutDiscardDispatchDeps> = {}): CheckoutDis
 		// The reset cleared the pin; the restart ran on worker B.
 		preservedWorkerOf: vi.fn().mockResolvedValue(null),
 		send: vi.fn().mockReturnValue(true),
+		cleanupCommandOf: vi.fn().mockResolvedValue(undefined),
 		...overrides,
 	};
 }
@@ -63,6 +64,21 @@ describe('pushPendingCheckoutDiscards', () => {
 			worktreeRoot: '.swarm-workspaces',
 		});
 		expect(d.settle).not.toHaveBeenCalled();
+	});
+
+	// Issue #1484: the discarded checkout may hold a crashed run's outside resources, and
+	// the discard is the last chance to release them from inside it.
+	it("carries the discarded repository's cleanup command", async () => {
+		const cleanupCommandOf = vi.fn().mockResolvedValue('npm run test:db:down');
+		const d = deps({ cleanupCommandOf });
+
+		await pushPendingCheckoutDiscards(WORKER_A, d);
+
+		expect(cleanupCommandOf).toHaveBeenCalledWith('p1', 'SmartTechBrewery/swarm');
+		expect(d.send).toHaveBeenCalledWith(
+			WORKER_A,
+			expect.objectContaining({ worktreeCleanupCommand: 'npm run test:db:down' }),
+		);
 	});
 
 	it('leaves the request pending when the worker is not connected here', async () => {

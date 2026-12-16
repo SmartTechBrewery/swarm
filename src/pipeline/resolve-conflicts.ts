@@ -43,6 +43,7 @@ import type { WorkerBranchUpdateOutcome } from '../scm/merge.js';
 import { MERGE_VERIFICATION_REFUSED } from '../worker/failure-diagnosis.js';
 import { GitWorktreeManager } from '../worker/git-worktree-manager.js';
 import { graftEnvironment } from '../worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 import { mergeCommitSubject } from './commit-subject-pattern.js';
 import { settleMergeResolution } from './merge-resolution.js';
 import {
@@ -144,6 +145,8 @@ interface GuardMigrationJournalOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
 	runAgent: typeof runAgentCli;
+	/** Env every pass's agent gets — the task's resource name ({@link taskResourceEnv}, issue #1484). */
+	agentEnv: Record<string, string>;
 }
 
 /**
@@ -201,6 +204,7 @@ async function guardMigrationJournal(options: GuardMigrationJournalOptions): Pro
 			logContext: { taskId, phase: 'resolve-conflicts-migration-repair', prNumber, headSha },
 			timeoutMs: options.timeoutMs,
 			signal: options.signal,
+			env: options.agentEnv,
 		});
 		if (repairAgent.exitCode !== 0) {
 			logger.warn('resolve-conflicts: migration-journal repair pass exited non-zero', {
@@ -390,6 +394,7 @@ async function readConflictHandoff(ctx: MergePassContext): Promise<ConflictHando
 				},
 				timeoutMs: ctx.timeoutMs,
 				signal: ctx.signal,
+				env: ctx.agentEnv,
 			});
 			if (repair.exitCode !== 0) {
 				logger.warn('resolve-conflicts: hand-off repair pass exited non-zero', {
@@ -626,6 +631,7 @@ async function deliverMergeAgainstCurrentBase(
 			},
 			timeoutMs: ctx.timeoutMs,
 			signal: ctx.signal,
+			env: ctx.agentEnv,
 		});
 		if (agentRunFailed(pass))
 			throw agentRunError(
@@ -723,6 +729,7 @@ export async function runResolveConflictsPhase(
 					logContext: { taskId, phase: 'resolve-conflicts', prNumber, headSha, baseSha },
 					timeoutMs,
 					signal,
+					env: taskResourceEnv(project, taskId),
 				});
 		if (agentRunFailed(agent)) {
 			const error = agentRunError(
@@ -755,6 +762,7 @@ export async function runResolveConflictsPhase(
 			timeoutMs,
 			signal,
 			runAgent,
+			agentEnv: taskResourceEnv(project, taskId),
 		};
 		// A resumed delivery already passed every gate in the attempt that first
 		// wrote the hand-off — delivery progress only exists past this point — so
