@@ -282,6 +282,29 @@ describe('toRepositoryEntries', () => {
 			},
 		]);
 	});
+
+	// Issue #1484: the worktree cleanup command is authored in `swarm.config.json` and
+	// has no input here, so it must survive a save exactly as the routing token does.
+	it('carries a worktree cleanup command this screen does not edit through a save', () => {
+		const rows = toRepositoryForms([
+			{
+				repo: 'acme/first',
+				baseBranch: 'main',
+				branchPrefix: 'issue-',
+				worktreeCleanupCommand: 'npm run test:db:down',
+			},
+		]);
+		expect(toRepositoryEntries(rows)).toEqual([
+			{
+				repo: 'acme/first',
+				baseBranch: 'main',
+				branchPrefix: 'issue-',
+				autoMerge: false,
+				reviewChecks: 'required',
+				worktreeCleanupCommand: 'npm run test:db:down',
+			},
+		]);
+	});
 });
 
 describe('repository list mutations', () => {

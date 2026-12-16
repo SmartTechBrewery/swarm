@@ -133,6 +133,7 @@ import { SWARM_GENERATED_SIGNATURE, swarmMarker } from '@/scm/swarm-origin.js';
 import { IMPLEMENTATION_NOTHING_TO_DELIVER } from '@/worker/failure-diagnosis.js';
 import { GitWorktreeManager, type WorktreeHandle } from '@/worker/git-worktree-manager.js';
 import { graftEnvironment } from '@/worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 
 // The static implementation prompt and its blocked-reason filename now live in
 // `src/pipeline/prompts/implementation.ts` (issue #135); re-exported so existing
@@ -1051,7 +1052,7 @@ export async function runImplementationPhase(
 					logContext: { taskId, phase: 'implementation', workItemId: workItem.id },
 					timeoutMs,
 					signal,
-					env: { GH_TOKEN: agentToken },
+					env: { GH_TOKEN: agentToken, ...taskResourceEnv(project, taskId) },
 				});
 
 		if (agentRunFailed(agent)) {

@@ -153,6 +153,32 @@ describe('project repository scoping (issue #684)', () => {
 			);
 		});
 
+		// Issue #1484: and so is the worktree cleanup command — the script it names
+		// lives in that repository's own code.
+		it("carries the named entry's own worktree cleanup command, absent when unstated", () => {
+			const withCleanup: ProjectRecord = {
+				...twoRepositoryRecord(),
+				repositories: [
+					{
+						repo: 'acme/first',
+						baseBranch: 'main',
+						branchPrefix: 'issue-',
+						worktreeCleanupCommand: 'npm run test:db:down',
+					},
+					{ repo: 'acme/second', baseBranch: 'develop', branchPrefix: 'task-' },
+				],
+			};
+			expect(scopeProjectToRepository(withCleanup, 'acme/first').worktreeCleanupCommand).toBe(
+				'npm run test:db:down',
+			);
+			expect(
+				Object.hasOwn(
+					scopeProjectToRepository(withCleanup, 'acme/second'),
+					'worktreeCleanupCommand',
+				),
+			).toBe(false);
+		});
+
 		it('throws rather than falling back when the repository is not the project’s', () => {
 			expect(() => scopeProjectToRepository(twoRepositoryRecord(), 'acme/third')).toThrow();
 		});

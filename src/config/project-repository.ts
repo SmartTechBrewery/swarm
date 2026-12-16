@@ -89,8 +89,9 @@ export function requireProjectRepository(record: ProjectRecord, repo: string): P
  * is a distinct case the registry lookup reports on. The entry's `autoMerge` (issue
  * #1066), its `reviewChecks` / `reviewChecksWaitMinutes` (issue #1109), its
  * `wipLimit` (issue #1185), its `branchPattern` (issue #1241) and its
- * `commitSubjectPattern` / `commitSubjectMaxLength` (issue #1242) are kept absent the
- * same way when the entry states none.
+ * `commitSubjectPattern` / `commitSubjectMaxLength` (issue #1242) and its
+ * `worktreeCleanupCommand` (issue #1484) are kept absent the same way when the entry
+ * states none.
  */
 export function scopeProjectToRepository(record: ProjectRecord, repo?: string): ProjectConfig {
 	const { repositories: _repositories, scm, ...shared } = record;
@@ -114,6 +115,9 @@ export function scopeProjectToRepository(record: ProjectRecord, repo?: string): 
 			? { reviewChecksWaitMinutes: entry.reviewChecksWaitMinutes }
 			: {}),
 		...(entry.wipLimit !== undefined ? { wipLimit: entry.wipLimit } : {}),
+		...(entry.worktreeCleanupCommand !== undefined
+			? { worktreeCleanupCommand: entry.worktreeCleanupCommand }
+			: {}),
 		...(scm ? { scm } : {}),
 	};
 }

@@ -86,6 +86,12 @@ export interface RepositoryEntry {
 	reviewChecksWaitMinutes?: number;
 	/** Tickets that may be in flight at once in this repository (issue #1185). Unset means 1. */
 	wipLimit?: number;
+	/**
+	 * The command that releases what an agent run created outside its worktree (issue
+	 * #1484). Authored in `swarm.config.json` and **not editable here** — carried
+	 * through like {@link pmRoutingToken}, so saving the tab cannot drop it.
+	 */
+	worktreeCleanupCommand?: string;
 }
 
 /**
@@ -148,6 +154,8 @@ export interface RepositoryForm {
 	 * with the row it belongs to, not with its old index.
 	 */
 	pmRoutingToken?: string;
+	/** Carried opaquely, never rendered (issue #1484) — for the reason {@link pmRoutingToken} is. */
+	worktreeCleanupCommand?: string;
 }
 
 /**
@@ -212,6 +220,9 @@ export function toRepositoryForms(repositories: RepositoryEntry[] | undefined): 
 		wipLimit: entry.wipLimit?.toString() ?? '',
 		...(entry.branchPrefix !== undefined ? { branchPrefix: entry.branchPrefix } : {}),
 		...(entry.pmRoutingToken ? { pmRoutingToken: entry.pmRoutingToken } : {}),
+		...(entry.worktreeCleanupCommand
+			? { worktreeCleanupCommand: entry.worktreeCleanupCommand }
+			: {}),
 	}));
 	return rows.length > 0 ? rows : [{ id: '1', ...NEW_REPOSITORY }];
 }
@@ -220,7 +231,8 @@ export function toRepositoryForms(repositories: RepositoryEntry[] | undefined): 
  * The `repositories` list to send on save. The whole list goes every time, because
  * `projects.update` replaces it wholesale — so a field this screen does not edit still
  * has to be written back, or saving the tab would delete it. `pmRoutingToken` (issue
- * #686) and `branchPrefix` (issue #1250) are such fields: authored in
+ * #686), `worktreeCleanupCommand` (issue #1484) and `branchPrefix` (issue #1250) are
+ * such fields: authored in
  * `swarm.config.json`, with no input here, and carried straight through from the row
  * they were read onto. The prefix is written exactly as stored — an explicit `''`
  * included, an absent one left absent — since an absent prefix means `issue-`.
@@ -251,6 +263,7 @@ export function toRepositoryEntries(rows: RepositoryForm[]): RepositoryEntry[] {
 			...(wait ? { reviewChecksWaitMinutes: Number(wait) } : {}),
 			...(wipLimit ? { wipLimit: Number(wipLimit) } : {}),
 			...(row.pmRoutingToken ? { pmRoutingToken: row.pmRoutingToken } : {}),
+			...(row.worktreeCleanupCommand ? { worktreeCleanupCommand: row.worktreeCleanupCommand } : {}),
 		};
 	});
 }

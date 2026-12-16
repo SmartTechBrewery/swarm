@@ -178,7 +178,11 @@ describe('runReviewPhase', () => {
 		expect(runArgs.cwd).toBe(deps.path);
 		// The prompt names the repository the run recorded, not the project's own.
 		expect(runArgs.args?.[0]).toContain(RUN_REPOSITORY);
-		expect(runArgs.env).toEqual({ GH_TOKEN: 'reviewer-token' });
+		// …plus the task's deterministic resource name (issue #1484).
+		expect(runArgs.env).toEqual({
+			GH_TOKEN: 'reviewer-token',
+			SWARM_RESOURCE_NAME: 'swarm-swarm-review-20',
+		});
 
 		// Env is grafted into the worktree before the agent runs.
 		expect(deps.graft).toHaveBeenCalledWith(deps.project.repoRoot, deps.path);

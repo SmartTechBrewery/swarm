@@ -16,6 +16,7 @@ const {
 	hasResumableDeferredRunMock,
 	hasLiveRunForTaskMock,
 	hasExecutingDispatchForTaskMock,
+	runWorktreeCleanupCommandMock,
 } = vi.hoisted(() => ({
 	claimWorktreeLeaseMock: vi.fn(),
 	releaseWorktreeLeaseMock: vi.fn(),
@@ -26,6 +27,14 @@ const {
 	hasResumableDeferredRunMock: vi.fn(),
 	hasLiveRunForTaskMock: vi.fn(),
 	hasExecutingDispatchForTaskMock: vi.fn(),
+	runWorktreeCleanupCommandMock: vi.fn(async () => 'succeeded'),
+}));
+
+// The cleanup command's own process handling is covered by its own suite
+// (`tests/unit/worktree/task-resources.test.ts`); here only *when* the manager asks
+// for it, and with what, is under test (issue #1484).
+vi.mock('@/worktree/task-resources.js', () => ({
+	runWorktreeCleanupCommand: runWorktreeCleanupCommandMock,
 }));
 
 vi.mock('@/worktree/worktree-lease.js', () => ({
@@ -172,6 +181,7 @@ describe('GitWorktreeManager', () => {
 		};
 		claimWorktreeLeaseMock.mockReset();
 		releaseWorktreeLeaseMock.mockReset();
+		runWorktreeCleanupCommandMock.mockClear();
 		// Reclaim-gate defaults: the lease is free to acquire, no live lease, and no
 		// resumable run pins the checkout — so a collision reclaims unless a test
 		// says otherwise.
@@ -1375,6 +1385,61 @@ describe('GitWorktreeManager', () => {
 			releaseWorktreeLeaseMock.mockClear();
 			await manager.cleanup('14');
 			expect(releaseWorktreeLeaseMock).toHaveBeenCalledWith('project-1', '14');
+		});
+
+		// Issue #1484: what the run created outside the checkout is released before the
+		// checkout goes, from inside it, under the task's own identity.
+		it("runs the repository's cleanup command in the checkout before removing it", async () => {
+			existingPaths.add(WORKTREE_14);
+			runWorktreeCleanupCommandMock.mockImplementationOnce(async () => {
+				expect(gitCalls).toHaveLength(0);
+				return 'succeeded';
+			});
+			await makeManager({
+				id: 'project-1',
+				worktreeCleanupCommand: 'npm run test:db:down',
+			}).cleanup('14');
+			expect(runWorktreeCleanupCommandMock).toHaveBeenCalledWith(
+				expect.objectContaining({
+					command: 'npm run test:db:down',
+					taskId: '14',
+					cwd: WORKTREE_14,
+					project: expect.objectContaining({ id: 'project-1' }),
+				}),
+			);
+			expect(gitCalls).toEqual([['worktree', 'remove', '--force', WORKTREE_14]]);
+		});
+
+		it('runs no command when the repository declares none, or the checkout is gone', async () => {
+			existingPaths.add(WORKTREE_14);
+			await makeManager().cleanup('14');
+			existingPaths.delete(WORKTREE_14);
+			await makeManager({ worktreeCleanupCommand: 'npm run test:db:down' }).cleanup('14');
+			expect(runWorktreeCleanupCommandMock).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('preserve', () => {
+		// Issue #1484: a deferred, timed-out or cancelled run keeps its checkout, but
+		// the run is over — its outside resources are released now, not at removal.
+		it('runs the cleanup command for a preserved checkout, then records the preservation', async () => {
+			existingPaths.add(WORKTREE_14);
+			const preserve = vi.fn(async () => {});
+			const runtime = { preserve } as unknown as WorktreeRuntime;
+			const manager = new GitWorktreeManager(
+				createMockProjectConfig({
+					id: 'project-1',
+					repoRoot: REPO_ROOT,
+					worktreeCleanupCommand: 'npm run test:db:down',
+				}),
+				runtime,
+			);
+			await manager.preserve('14', 'run-1');
+			expect(runWorktreeCleanupCommandMock).toHaveBeenCalledWith(
+				expect.objectContaining({ command: 'npm run test:db:down', cwd: WORKTREE_14 }),
+			);
+			expect(preserve).toHaveBeenCalledWith('project-1', '14', 'run-1');
+			expect(gitCalls).toHaveLength(0);
 		});
 	});
 

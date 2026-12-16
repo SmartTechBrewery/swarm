@@ -117,6 +117,7 @@ import {
 import { type PullRequestContext, writePullRequestContext } from '@/scm/pull-request-context.js';
 import { GitWorktreeManager } from '@/worker/git-worktree-manager.js';
 import { graftEnvironment } from '@/worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 
 /** The hand-off file the review agent writes its verdict and findings to, at the worktree root. */
 export const REVIEW_VERDICT_FILENAME = HANDOFF_FILENAMES.review;
@@ -473,7 +474,7 @@ async function produceReviewAgentResult(
 		logContext: { taskId, phase: 'review', prNumber, headSha },
 		timeoutMs,
 		signal,
-		env: { GH_TOKEN: agentToken },
+		env: { GH_TOKEN: agentToken, ...taskResourceEnv(project, taskId) },
 	});
 	return { agent, isReReview, passOrdinal };
 }

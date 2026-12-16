@@ -2325,6 +2325,21 @@ explanation for one that vanished mid-run. Raise `abandonedAfterDays` for a proj
 whose checkouts are meant to sit untouched for longer, or lengthen
 `SWARM_WORKTREE_ABANDONED_SWEEP_INTERVAL_MS` to sweep the fleet less often.
 
+**Containers or networks pile up on a worker machine.** A worktree removal deletes
+only the checkout, so anything an agent started outside it — a test database brought
+up with `docker compose`, its network — stays behind unless the repository tells
+SWARM how to release it (issue #1484). Declare the command in
+[`repositories[].worktreeCleanupCommand`](./configuration.md#repositories) (for
+example `npm run test:db:down`) and have the project's scripts name what they create
+after `SWARM_RESOURCE_NAME`, which every agent run gets (`swarm-<project>-<task>`).
+SWARM then runs the command in the checkout when a run's checkout is preserved and
+before any checkout is removed, so a crashed run is released by the next sweep that
+removes its checkout. It is bounded at 2 minutes and never fails a phase; a failure
+is logged at `warn` as `Worktree cleanup command failed` (or `… timed out`) with the
+command's output, and a success at `info` as `Worktree cleanup command finished`.
+Resources created before the setting — or under a name the agent picked itself —
+are not found by it and have to be removed by hand once (`docker network prune`).
+
 **A newly opened pull request waits for its checks before Review starts** (issue
 #1123). Opening a pull request no longer starts its Review straight away. SWARM
 reads the head's checks first, exactly as it does when they complete. A green head

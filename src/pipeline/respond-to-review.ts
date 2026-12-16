@@ -136,6 +136,7 @@ import {
 import { GitWorktreeManager } from '@/worker/git-worktree-manager.js';
 import { assertBranchSyncReachedOrigin } from '@/worktree/commit-availability.js';
 import { graftEnvironment } from '@/worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 import { isArtifactNumberTaskId, taskIdFromTaskBranch } from './task-branch.js';
 
 /** The file the respond agent is instructed to write its outcome to, at the worktree root. */
@@ -614,7 +615,7 @@ export async function runRespondToReviewPhase(
 					logContext: { taskId, phase: 'respond-to-review', prNumber, prBranch },
 					timeoutMs,
 					signal,
-					env: { GH_TOKEN: agentToken },
+					env: { GH_TOKEN: agentToken, ...taskResourceEnv(project, taskId) },
 				});
 
 		if (agentRunFailed(agent)) {

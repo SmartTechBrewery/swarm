@@ -29,6 +29,8 @@ import { type ProjectConfig, ProjectConfigBaseSchema } from './schema.js';
  * plus `scm` — the project's SCM provider discriminator (issue #478), which is
  * non-secret and is what lets a DB-free worker resolve its own provider through
  * `requireProjectSCMProvider` (`src/transport/assignment-execution.ts`).
+ * `worktreeCleanupCommand` (issue #1484) travels because it is run *on* the worker,
+ * by the `GitWorktreeManager` that preserves and removes the task's checkout there.
  */
 export const WORKER_SAFE_KEYS = [
 	'id',
@@ -43,6 +45,7 @@ export const WORKER_SAFE_KEYS = [
 	'commitSubjectMaxLength',
 	'agents',
 	'worktreeRetention',
+	'worktreeCleanupCommand',
 ] as const;
 
 /**

@@ -928,6 +928,23 @@ export const ProjectRepositorySchema = z.object({
 	 * an entry written before this key existed must still read as the default.
 	 */
 	wipLimit: z.number().int().positive().optional(),
+
+	/**
+	 * A shell command that releases what an agent run in **this** repository created
+	 * outside its worktree (issue #1484) — e.g. `npm run test:db:down` for a test
+	 * database started through `docker compose`. SWARM runs it with the task worktree
+	 * as `cwd`, the worker's environment plus `SWARM_RESOURCE_NAME` (the task's
+	 * deterministic resource name, `taskResourceName`, `src/worktree/task-resources.ts`),
+	 * when a run's checkout is preserved for a later attempt and before any checkout is
+	 * removed — so a run that ends however it ends, and a checkout a crash left behind,
+	 * is released at the latest when it is cleaned up.
+	 *
+	 * Best-effort: bounded in time, and a failure or timeout is logged, never fatal to
+	 * the phase, its delivery or the worktree removal. Unset means nothing runs, exactly
+	 * as before. Per repository because which script releases what is a property of the
+	 * repository's own code; SWARM names no tool (Docker included) itself.
+	 */
+	worktreeCleanupCommand: z.string().trim().min(1).optional(),
 });
 
 /**

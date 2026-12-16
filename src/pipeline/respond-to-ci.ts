@@ -81,6 +81,7 @@ import {
 import { GitWorktreeManager } from '@/worker/git-worktree-manager.js';
 import { assertBranchSyncReachedOrigin } from '@/worktree/commit-availability.js';
 import { graftEnvironment } from '@/worktree/graft.js';
+import { taskResourceEnv } from '../worktree/task-resources.js';
 import { taskIdFromTaskBranch } from './task-branch.js';
 
 /** The file the CI-fix agent is instructed to write its outcome to, at the worktree root. */
@@ -347,7 +348,7 @@ export async function runRespondToCiPhase(
 					logContext: { taskId, phase: 'respond-to-ci', prNumber, headSha },
 					timeoutMs,
 					signal,
-					env: { GH_TOKEN: agentToken },
+					env: { GH_TOKEN: agentToken, ...taskResourceEnv(project, taskId) },
 				});
 
 		if (agentRunFailed(agent)) {

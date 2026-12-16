@@ -235,7 +235,11 @@ describe('runRespondToCiPhase', () => {
 		expect(runArgs.cli).toBe('claude');
 		expect(runArgs.cwd).toBe(deps.path);
 		expect(runArgs.args?.[0]).toContain(deps.headSha);
-		expect(runArgs.env).toEqual({ GH_TOKEN: 'implementer-token' });
+		// …plus the task's deterministic resource name (issue #1484).
+		expect(runArgs.env).toEqual({
+			GH_TOKEN: 'implementer-token',
+			SWARM_RESOURCE_NAME: 'swarm-swarm-respond-ci-64',
+		});
 
 		// Env is grafted into the worktree before the agent runs.
 		expect(deps.graft).toHaveBeenCalledWith(deps.project.repoRoot, deps.path);
