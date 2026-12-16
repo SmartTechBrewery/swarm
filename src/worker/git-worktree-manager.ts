@@ -269,7 +269,10 @@ export class GitWorktreeManager {
 
 	/**
 	 * Run the repository's declared `worktreeCleanupCommand` in the task's checkout
-	 * (issue #1484, `../worktree/task-resources.ts`). A no-op when the repository
+	 * (issue #1484, `../worktree/task-resources.ts`). Read off this manager's project,
+	 * which a DB-free worker's fleet sweep and discard build from their control frames
+	 * — the frames carry the command for exactly that reason
+	 * (`../transport/{worktree-sweep,checkout-discard}.ts`). A no-op when the repository
 	 * declares none or the checkout is not on disk — the command runs *in* it, and a
 	 * project's scripts are not guaranteed to exist anywhere else. Never throws:
 	 * {@link runWorktreeCleanupCommand} logs and bounds every failure, so releasing

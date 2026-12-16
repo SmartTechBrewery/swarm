@@ -223,8 +223,10 @@ async function runDiscard(
  *
  * The host-local runtime is built with the reset run's id as its owner key, which is
  * what makes the run's *own* preservation pin not block the claim while another run's
- * fresh pin still does. The project value carries the three fields the manager reads
- * here and nothing else, the same assertion `./worktree-sweep.ts` makes.
+ * fresh pin still does. The project value carries the fields the manager reads here
+ * and nothing else, the same assertion `./worktree-sweep.ts` makes — the frame's
+ * `worktreeCleanupCommand` among them, so the removal releases what the reset run
+ * created outside its checkout first (issue #1484).
  */
 export function discardRunCheckout(
 	inFlight: Set<string>,
@@ -234,6 +236,9 @@ export function discardRunCheckout(
 			id: frame.projectId,
 			repoRoot,
 			worktreeRoot: frame.worktreeRoot,
+			...(frame.worktreeCleanupCommand
+				? { worktreeCleanupCommand: frame.worktreeCleanupCommand }
+				: {}),
 		} as unknown as ProjectConfig;
 		const runtime = createHostLocalWorktreeRuntime({
 			repoRoot,

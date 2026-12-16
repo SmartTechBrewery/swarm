@@ -2333,8 +2333,9 @@ SWARM how to release it (issue #1484). Declare the command in
 example `npm run test:db:down`) and have the project's scripts name what they create
 after `SWARM_RESOURCE_NAME`, which every agent run gets (`swarm-<project>-<task>`).
 SWARM then runs the command in the checkout when a run's checkout is preserved and
-before any checkout is removed, so a crashed run is released by the next sweep that
-removes its checkout. It is bounded at 2 minutes and never fails a phase; a failure
+before any checkout is removed, so a crashed run is released by the next sweep or
+Reset & restart discard that removes its checkout (on a federated worker, once it runs
+a build that includes this setting). It is bounded at 2 minutes and never fails a phase; a failure
 is logged at `warn` as `Worktree cleanup command failed` (or `… timed out`) with the
 command's output, and a success at `info` as `Worktree cleanup command finished`.
 Resources created before the setting — or under a name the agent picked itself —

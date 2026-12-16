@@ -614,6 +614,19 @@ export const WorktreeSweepProjectSchema = z.object({
 	projectId: z.string().min(1),
 	worktreeRoot: z.string().min(1),
 	abandonedAfterDays: z.number().int().positive(),
+	/**
+	 * The project's per-repository `worktreeCleanupCommand`s (issue #1484), one entry
+	 * per repository that declares one — omitted when none does. Keyed by repository
+	 * because the frame sweeps every checkout root the machine holds: the machine runs
+	 * an entry's command only under the root an assignment for that repository would
+	 * use (`selectCheckout`, `./worker-checkouts.ts`), never another repository's
+	 * script in the wrong tree. The command is already a worker-safe key
+	 * (`../config/worker-config.ts`), so carrying it widens nothing a daemon may hold.
+	 * Optional and additive: an older daemon strips it and sweeps as before.
+	 */
+	worktreeCleanupCommands: z
+		.array(z.object({ repository: z.string().min(1), command: z.string().min(1) }))
+		.optional(),
 });
 export type WorktreeSweepProject = z.infer<typeof WorktreeSweepProjectSchema>;
 
@@ -685,6 +698,13 @@ export const CheckoutDiscardSchema = z.object({
 	repository: z.string().min(1),
 	taskId: z.string().min(1),
 	worktreeRoot: z.string().min(1),
+	/**
+	 * `repository`'s declared `worktreeCleanupCommand` (issue #1484), run in the
+	 * checkout before it is removed so a crashed run's outside resources go with it.
+	 * Omitted when the repository declares none. Worker-safe already, and additive: an
+	 * older daemon strips it and discards as before.
+	 */
+	worktreeCleanupCommand: z.string().min(1).optional(),
 });
 export type CheckoutDiscard = z.infer<typeof CheckoutDiscardSchema>;
 

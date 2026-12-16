@@ -477,6 +477,7 @@ async function main(): Promise<void> {
 		// peer must not swap the install root under a daemon that is mid-removal.
 		onWorktreeSweep: createWorktreeSweepHandler({
 			repoRoots,
+			checkouts,
 			controlPlaneUrl,
 			workerCredential: credential,
 			inFlight,

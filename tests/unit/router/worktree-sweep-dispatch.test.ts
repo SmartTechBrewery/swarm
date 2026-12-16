@@ -1,6 +1,6 @@
 import type { WSContext } from 'hono/ws';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ProjectConfig } from '@/config/schema.js';
+import type { ProjectRecord } from '@/config/schema.js';
 import type { Worker } from '@/identity/worker.js';
 import type { WorkerEnrollment } from '@/identity/worker-enrollment.js';
 import { deregisterConnection, registerConnection } from '@/router/worker-connections.js';
@@ -9,7 +9,7 @@ import {
 	resendPendingWorktreeSweepToWorker,
 	subscribeWorktreeSweepDispatch,
 } from '@/router/worktree-sweep-dispatch.js';
-import { createMockProjectConfig } from '../../helpers/factories.js';
+import { createMockProjectRecord } from '../../helpers/factories.js';
 
 /**
  * The bridge from a recorded sweep request to a pushed frame (issue #955).
@@ -40,10 +40,10 @@ const { listEnrollmentsForWorker } = vi.hoisted(() => ({
 }));
 vi.mock('@/db/repositories/workerEnrollmentsRepository.js', () => ({ listEnrollmentsForWorker }));
 
-const { findProjectByIdFromDb } = vi.hoisted(() => ({
-	findProjectByIdFromDb: vi.fn<(id: string) => Promise<ProjectConfig | undefined>>(),
+const { findProjectRecordByIdFromDb } = vi.hoisted(() => ({
+	findProjectRecordByIdFromDb: vi.fn<(id: string) => Promise<ProjectRecord | undefined>>(),
 }));
-vi.mock('@/db/repositories/projectsRepository.js', () => ({ findProjectByIdFromDb }));
+vi.mock('@/db/repositories/projectsRepository.js', () => ({ findProjectRecordByIdFromDb }));
 
 /** WebSocket `readyState`: OPEN. */
 const OPEN = 1;
@@ -147,10 +147,12 @@ beforeEach(() => {
 	getWorker.mockReset();
 	listEnrollmentsForWorker.mockReset();
 	listEnrollmentsForWorker.mockResolvedValue([enrollment()]);
-	findProjectByIdFromDb.mockReset();
-	findProjectByIdFromDb.mockImplementation(async (id: string) =>
+	findProjectRecordByIdFromDb.mockReset();
+	findProjectRecordByIdFromDb.mockImplementation(async (id: string) =>
 		id === 'swarm'
-			? createMockProjectConfig({ worktreeRetention: { abandonedAfterDays: 21 } })
+			? createMockProjectRecord({
+					worktreeRetention: { maxWorktrees: 20, abandonedAfterDays: 21 },
+				})
 			: undefined,
 	);
 	connections = [];
@@ -191,8 +193,8 @@ describe('pushPendingWorktreeSweep', () => {
 			enrollment(),
 			enrollment({ id: 'other', projectId: 'cascade' }),
 		]);
-		findProjectByIdFromDb.mockImplementation(async (id: string) =>
-			createMockProjectConfig({ id, worktreeRoot: `.${id}-trees` }),
+		findProjectRecordByIdFromDb.mockImplementation(async (id: string) =>
+			createMockProjectRecord({ id, worktreeRoot: `.${id}-trees` }),
 		);
 
 		await pushPendingWorktreeSweep(WORKER_ID);
@@ -243,6 +245,37 @@ describe('pushPendingWorktreeSweep', () => {
 
 		expect(framesOn(ws)[0].projects).toEqual([
 			{ projectId: 'swarm', worktreeRoot: '.swarm-workspaces', abandonedAfterDays: 21 },
+		]);
+	});
+
+	// Issue #1484: the machine sweeps every checkout root it holds, so each repository's
+	// own release command travels keyed by that repository — and only the ones declared.
+	it('carries each repository’s cleanup command, keyed by repository', async () => {
+		const ws = connect(WORKER_ID);
+		getWorker.mockResolvedValue(workerWith(pending()));
+		findProjectRecordByIdFromDb.mockResolvedValue(
+			createMockProjectRecord({
+				id: 'swarm',
+				repositories: [
+					{ repo: 'SmartTechBrewery/swarm', worktreeCleanupCommand: 'npm run test:db:down' },
+					{ repo: 'SmartTechBrewery/docs' },
+					{ repo: 'SmartTechBrewery/api', worktreeCleanupCommand: 'make down' },
+				],
+			}),
+		);
+
+		await pushPendingWorktreeSweep(WORKER_ID);
+
+		expect(framesOn(ws)[0].projects).toEqual([
+			{
+				projectId: 'swarm',
+				worktreeRoot: '.swarm-workspaces',
+				abandonedAfterDays: 10,
+				worktreeCleanupCommands: [
+					{ repository: 'SmartTechBrewery/swarm', command: 'npm run test:db:down' },
+					{ repository: 'SmartTechBrewery/api', command: 'make down' },
+				],
+			},
 		]);
 	});
 

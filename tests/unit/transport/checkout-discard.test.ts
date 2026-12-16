@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +43,11 @@ function frame(overrides: Partial<CheckoutDiscard> = {}): CheckoutDiscard {
 describe('checkout-discard frame', () => {
 	it('parses as a control-plane message', () => {
 		expect(ControlPlaneMessageSchema.parse(frame())).toEqual(frame());
+	});
+
+	it('parses with the repository’s cleanup command', () => {
+		const withCommand = frame({ worktreeCleanupCommand: 'npm run test:db:down' });
+		expect(ControlPlaneMessageSchema.parse(withCommand)).toEqual(withCommand);
 	});
 });
 
@@ -117,6 +122,25 @@ describe('discardRunCheckout (real git)', () => {
 		).provision(TASK_ID, { runId: OTHER_RUN_ID, branch: 'issue-2113-fresh' });
 		expect(handle.path).toBe(path);
 		expect(existsSync(join(path, 'staged.txt'))).toBe(false);
+	});
+
+	// Issue #1484: a reset run that crashed may have left resources outside its
+	// checkout; the discard is the last moment the repository's command can run in it.
+	it("runs the repository's cleanup command in the checkout before discarding it", async () => {
+		const path = await preservedCheckout();
+		const marker = join(root, 'released');
+		// `staged.txt` exists only inside the checkout, so the marker proves the command
+		// ran there and before the removal.
+		const command = `test -f staged.txt && printf '%s' "$SWARM_RESOURCE_NAME" > '${marker}'`;
+
+		const result = await discardRunCheckout(new Set())(
+			frame({ worktreeCleanupCommand: command }),
+			repoRoot,
+		);
+
+		expect(result.outcome).toBe('discarded');
+		expect(existsSync(path)).toBe(false);
+		expect(readFileSync(marker, 'utf8')).toBe('swarm-p1-2119-conflicts');
 	});
 
 	it("keeps a checkout another run's pin protects", async () => {
