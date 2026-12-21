@@ -9,8 +9,10 @@
  *    originally written against — has no such flag, while 1.1.10 lists it in
  *    `--help` as `Output format for print mode (text, json, stream-json)`.
  *  - `--print-timeout`: `Timeout for print mode wait (default 5m0s)`, observed
- *    on 1.1.5. Without it every Antigravity run is capped at agy's own 5
- *    minutes regardless of the phase's configured budget (issue #999).
+ *    on 1.1.5. Without it every Antigravity run on such a build is capped at
+ *    agy's own 5 minutes regardless of the phase's configured budget (issue
+ *    #999). 1.6.1 defaults it to `0s` (wait for the turn) instead, but SWARM
+ *    still passes its own budget wherever the flag is declared.
  *
  * We probe `--help` rather than gate on a `--version` floor: help states the
  * capability directly, whereas the release that first added each flag is

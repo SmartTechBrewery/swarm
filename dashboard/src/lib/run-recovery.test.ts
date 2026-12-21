@@ -104,7 +104,7 @@ describe('recoverButtonLabel', () => {
 describe('overrideSelectionChanged', () => {
 	const seeded: OverrideSelection = {
 		cli: 'antigravity',
-		model: 'gemini-3.8-flash',
+		model: 'gemini-4-hydrogen',
 		reasoning: 'high',
 	};
 
@@ -114,7 +114,7 @@ describe('overrideSelectionChanged', () => {
 
 	// The reported defect: only the model moved, within the same CLI (issue #989).
 	it('reports a model-only edit, so a same-CLI downgrade still submits an override', () => {
-		expect(overrideSelectionChanged(seeded, { ...seeded, model: 'gemini-3.7-flash' })).toBe(true);
+		expect(overrideSelectionChanged(seeded, { ...seeded, model: 'gemini-helium' })).toBe(true);
 	});
 
 	it.each([
@@ -226,10 +226,10 @@ describe('seedOverrideSelection', () => {
 		expect(
 			seedOverrideSelection({
 				engine: 'antigravity',
-				model: 'gemini-3.6-flash-high',
+				model: 'gemini-helium-high',
 				reasoning: null,
 			}),
-		).toEqual({ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' });
+		).toEqual({ cli: 'antigravity', model: 'gemini-helium', reasoning: 'high' });
 	});
 
 	// The second place the popup had to pick a claude model with nothing to go on,

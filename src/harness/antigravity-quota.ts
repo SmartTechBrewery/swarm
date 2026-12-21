@@ -6,7 +6,8 @@
  * print-mode answers for read-only slash commands, so `agy --output-format json
  * -p "/quota"` (`/usage` is an alias) is answered from the CLI's own state — no
  * agent turn, no tokens — and prints a structured `command` block alongside the
- * usual print-mode envelope. Verified live against 1.1.12:
+ * usual print-mode envelope. Verified live against 1.1.12, which reported two
+ * limit groups with a weekly and a 5-hour window each:
  *
  *   {"command":{"name":"usage","data":{"groups":[
  *     {"name":"Gemini Models","buckets":[
@@ -15,6 +16,14 @@
  *       {"id":"gemini-5h","window":"5h","remaining_fraction":1,
  *        "reset_time":"2026-08-11T21:55:11Z"}]},
  *     {"name":"Claude and GPT models","buckets":[…]}]}}}
+ *
+ * agy 1.6.1 (issue #1486) reports a single group with a weekly window only —
+ * no Claude/GPT group and no 5-hour window, since it serves Gemini alone:
+ *
+ *   {"command":{"name":"usage","data":{"groups":[
+ *     {"name":"Gemini Models","buckets":[
+ *       {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.98,
+ *        "reset_time":"2026-12-28T16:12:25Z"}]}]}}}
  *
  *   {"command":{"name":"credits","data":{"remaining_credits":0,
  *     "upgrade_uri":"https://antigravity.google/g1-upgrade"}}}
@@ -25,13 +34,15 @@
  *    `usedPercent` and the dashboard renders `100 - usedPercent`. The fraction is
  *    therefore inverted here rather than stored as reported; storing it as-is
  *    would show an untouched limit as exhausted.
- *  - **Both groups are reported.** Antigravity splits its allowance into a Gemini
- *    group and a Claude/GPT group, each with its own weekly and 5-hour window,
- *    and the four move independently — so all four are emitted rather than
- *    collapsed or picked between. A bucket's own `name` ("Weekly Limit
- *    Remaining") doesn't say which group it belongs to, so a window's name
- *    combines the group with a label derived from the window's *reported*
- *    duration, never from the slot it arrived in.
+ *  - **Every reported window is emitted, and no other.** Antigravity has split
+ *    its allowance into a varying set of groups and windows — 1.1.12 reported a
+ *    Gemini and a Claude/GPT group with a weekly and a 5-hour window each (four
+ *    windows that move independently), 1.6.1 a single Gemini group with a weekly
+ *    window — so each bucket agy sent becomes one window, never collapsed,
+ *    picked between, or padded out to a shape this build didn't report. A
+ *    bucket's own `name` ("Weekly Limit Remaining") doesn't say which group it
+ *    belongs to, so a window's name combines the group with a label derived
+ *    from the window's *reported* duration, never from the slot it arrived in.
  *  - **`reset_time` is already an ISO instant**, so it needs no conversion (Codex
  *    reports epoch seconds and does).
  *
@@ -57,7 +68,7 @@ const AntigravityBucketSchema = z.object({
 });
 type AntigravityBucket = z.infer<typeof AntigravityBucketSchema>;
 
-/** A family of models sharing one weekly and one 5-hour limit. */
+/** A family of models sharing its limits — one weekly window on 1.6.1, weekly + 5-hour before. */
 const AntigravityGroupSchema = z.object({
 	name: z.string().optional(),
 	buckets: z.array(AntigravityBucketSchema).optional(),
@@ -242,7 +253,7 @@ export interface AntigravityQuotaReading {
  * all — nothing to show, so the caller keeps its run-derived fallback.
  *
  * The snapshot-level headline comes from the **most-consumed** window rather
- * than from whichever group agy listed first: with four independent windows,
+ * than from whichever group agy listed first: with several independent windows,
  * the one nearest exhaustion is the one that will actually block a run.
  */
 export function readAntigravityQuota(data: unknown): AntigravityQuotaReading | undefined {

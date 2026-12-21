@@ -22,14 +22,16 @@
  *    range runs one level *above* claude's — `ultra`, which the GPT-6 and
  *    GPT-5.6 Sol/Terra entries accept and nothing on claude does (issue #893).
  *  - `antigravity` (agy 1.1.5+): the reasoning effort is part of the model
- *    *slug* `agy models` prints (`gemini-3.6-flash-high`) — the string `--model`
+ *    *slug* `agy models` prints (`gemini-4-hydrogen-high`) — the string `--model`
  *    pins reliably — so a logical model + reasoning maps back to that exact slug.
- *    agy also grew a separate `--effort low|medium|high` flag, but SWARM keeps
- *    driving it through the combined slug rather than the flag. Single-variant
- *    models (`claude-sonnet-4-6`, `gpt-oss-120b-medium`) expose no reasoning
- *    choice — their slug is fixed. Pre-1.1.5 agy printed parenthesized display
- *    strings (`"Gemini 3.6 Flash (High)"`) instead; those linger only as legacy
- *    config values (`LEGACY_ANTIGRAVITY_DISPLAY_STRINGS`), never a launch target.
+ *    agy also grew a separate `--effort` flag (1.6.1 declares
+ *    `none|low|medium|high|xhigh|max`), but SWARM keeps driving it through the
+ *    combined slug, which 1.6.1 still accepts. agy once also served single-variant
+ *    models (`claude-sonnet-4-6`, `gpt-oss-120b-medium`) with a fixed slug and no
+ *    reasoning choice; 1.6.1 serves none, so they survive only as retirements.
+ *    Pre-1.1.5 agy printed parenthesized display strings
+ *    (`"Gemini 3.6 Flash (High)"`) instead; those linger only as legacy config
+ *    values (`LEGACY_ANTIGRAVITY_DISPLAY_STRINGS`), never a launch target.
  *
  * These are capability *inputs* observed on the current dev host, not a promise
  * that provider catalogs never change — hence the legacy back-compat sets
@@ -79,13 +81,13 @@ export function isReasoningLevel(value: unknown): value is ReasoningLevel {
  * One logical model a phase/run can be configured to use.
  *
  * `id` is the stable value stored in config (`AgentConfig.model`) — a claude
- * alias, a codex short id, or a *logical* antigravity name (`gemini-3.6-flash`,
- * not the combined `"Gemini 3.6 Flash (High)"` display string). `label` is what
+ * alias, a codex short id, or a *logical* antigravity name (`gemini-4-hydrogen`,
+ * not the combined `gemini-4-hydrogen-high` slug). `label` is what
  * the dashboard's Model selector shows.
  *
  * `reasoningChoices` are the normalized levels the user may pick; an empty list
  * means the model exposes no reasoning choice (an antigravity single-variant
- * model, or any model whose CLI we don't drive with a level). `defaultReasoning`
+ * model — none is live today — or any model whose CLI we don't drive with a level). `defaultReasoning`
  * is the level used when none is chosen and it is discoverable — `null` when the
  * CLI controls the default itself (claude) or none is reliably known.
  *
@@ -182,77 +184,45 @@ const CODEX_CAPABILITIES: readonly ModelCapability[] = [
 }));
 
 /**
- * A Gemini Flash tier, which every version of it exposes identically: low /
- * medium / high, each folding back into the `gemini-<version>-flash-<level>`
- * slug `agy models` prints. Spelled once rather than per version so adding the
- * next Flash release can't accidentally state a different tier set for it.
+ * The reasoning tiers every model agy 1.6.1 serves exposes: low through xhigh,
+ * each folding back into the `<id>-<level>` slug `agy models` prints
+ * (`gemini-4-hydrogen-high`).
  */
-function geminiFlashTier(version: string): ModelCapability {
+const ANTIGRAVITY_TIERS = ['low', 'medium', 'high', 'xhigh'] as const;
+
+/**
+ * One tiered Gemini model, in the `gemini-<name>-<level>` slug shape agy 1.6.1
+ * prints. Spelled once rather than per model so the next release can't
+ * accidentally state a different tier set or slug shape for one of them.
+ */
+function geminiTieredModel(id: string, label: string): ModelCapability {
 	return {
 		cli: 'antigravity',
-		id: `gemini-${version}-flash`,
-		label: `Gemini ${version} Flash`,
-		reasoningChoices: ['low', 'medium', 'high'],
+		id,
+		label,
+		reasoningChoices: ANTIGRAVITY_TIERS,
 		defaultReasoning: 'medium',
-		variantByReasoning: {
-			low: `gemini-${version}-flash-low`,
-			medium: `gemini-${version}-flash-medium`,
-			high: `gemini-${version}-flash-high`,
-		},
+		variantByReasoning: Object.fromEntries(
+			ANTIGRAVITY_TIERS.map((level) => [level, `${id}-${level}`]),
+		),
 	};
 }
 
 /**
  * `agy --model <slug>`. The logical model + reasoning re-combine into the exact
- * `agy models` slug (`gemini-3.6-flash-high`). Flash/Pro expose reasoning tiers;
- * the Claude/GPT-OSS entries are single fixed slugs (no reasoning choice).
+ * `agy models` slug (`gemini-4-hydrogen-high`).
  *
- * Listed in the order `agy models` prints them (newest Flash first), which is
- * also the order the dashboard's Model selector offers. Verified against agy
- * 1.1.28; Gemini 3.5 Flash was withdrawn by that release and lives on only in
- * {@link RETIRED_ANTIGRAVITY_MODELS} (issue #892).
+ * Verified against agy 1.6.1 on 2026-12-21 (issue #1486), which serves exactly
+ * two model families — Gemini 4 Hydrogen and Gemini Helium, each with
+ * low/medium/high/xhigh — and rejects every slug the earlier catalog launched
+ * (Gemini 3.6–3.8 Flash, 3.1 Pro, Claude Sonnet/Opus 4.6, GPT-OSS 120B). Those
+ * live on only in {@link RETIRED_ANTIGRAVITY_MODELS}. Hydrogen is listed first
+ * because it is the coded default, which keeps the default at the top of the
+ * dashboard's Model selector; `agy models` itself prints Helium first.
  */
 const ANTIGRAVITY_CAPABILITIES: readonly ModelCapability[] = [
-	geminiFlashTier('3.8'),
-	geminiFlashTier('3.7'),
-	geminiFlashTier('3.6'),
-	{
-		cli: 'antigravity',
-		id: 'gemini-3.1-pro',
-		label: 'Gemini 3.1 Pro',
-		reasoningChoices: ['low', 'high'],
-		// Pro exposes no medium tier; default to high (the heavier tier) so an
-		// un-reasoned Pro selection still launches a real, documented variant.
-		defaultReasoning: 'high',
-		variantByReasoning: {
-			low: 'gemini-3.1-pro-low',
-			high: 'gemini-3.1-pro-high',
-		},
-	},
-	{
-		cli: 'antigravity',
-		id: 'claude-sonnet-4.6',
-		label: 'Claude Sonnet 4.6',
-		reasoningChoices: [],
-		defaultReasoning: null,
-		fixedVariant: 'claude-sonnet-4-6',
-	},
-	{
-		cli: 'antigravity',
-		id: 'claude-opus-4.6',
-		label: 'Claude Opus 4.6',
-		reasoningChoices: [],
-		defaultReasoning: null,
-		fixedVariant: 'claude-opus-4-6-thinking',
-	},
-	{
-		cli: 'antigravity',
-		id: 'gpt-oss-120b',
-		label: 'GPT-OSS 120B',
-		reasoningChoices: [],
-		defaultReasoning: null,
-		fixedVariant: 'gpt-oss-120b-medium',
-	},
+	geminiTieredModel('gemini-4-hydrogen', 'Gemini 4 Hydrogen'),
+	geminiTieredModel('gemini-helium', 'Gemini Helium'),
 ];
 
 /** Every logical model, keyed by CLI. The catalog the whole app reads. */
@@ -291,22 +261,23 @@ export const ALL_AGENT_MODELS: readonly string[] = [
 /**
  * Coded default logical model per agent CLI when no configuration overrides it.
  *
- * Antigravity's is the same model a retired selection migrates onto
- * ({@link RETIRED_ANTIGRAVITY_MODELS}) rather than the newest Flash tier: it is
- * the Flash release SWARM has actually run whole phases on, and the default is
- * what every unconfigured phase inherits, so it moves on evidence from real runs
- * rather than on a model's arrival in `agy models` (issue #892). 3.7/3.8 Flash
- * are selectable per phase from the day they are listed.
+ * Antigravity's is the same model every retired selection migrates onto
+ * ({@link RETIRED_ANTIGRAVITY_MODELS}). The default is what every unconfigured
+ * phase inherits, so it normally moves on evidence from real runs rather than on
+ * a model's arrival in `agy models` (issue #892) — but agy 1.6.1 withdrew the
+ * whole earlier catalog at once, the previous default `gemini-3.6-flash`
+ * included, so Gemini 4 Hydrogen became the default by operator decision on
+ * 2026-12-21 (issue #1486). Gemini Helium is selectable per phase.
  */
 export const DEFAULT_MODEL_PER_CLI: Record<AgentCli, string> = {
 	claude: 'sonnet',
-	antigravity: 'gemini-3.6-flash',
+	antigravity: 'gemini-4-hydrogen',
 	codex: 'gpt-5.6-terra',
 };
 
 /**
- * Every combined `agy models` slug SWARM can launch (`gemini-3.6-flash-high`,
- * `claude-sonnet-4-6`, …) — the exact strings agy 1.1.5+ accepts on `--model`.
+ * Every combined `agy models` slug SWARM can launch (`gemini-4-hydrogen-high`,
+ * `gemini-helium-low`, …) — the exact strings agy 1.6.1 accepts on `--model`.
  * Derived from the capabilities so it can't drift from what `resolveModelLaunch`
  * emits; `splitAntigravityModel` decomposes any of them back into logical model
  * + reasoning. A retired model's slugs are therefore absent by construction —
@@ -326,7 +297,10 @@ export const ANTIGRAVITY_MODEL_SLUGS: readonly string[] = ANTIGRAVITY_CAPABILITI
  * (which then launches today's slug), so those configs keep working (issue #180,
  * #409). A string naming a model the provider has since retired keeps its entry
  * here and picks up the replacement on the second hop — the two sets compose
- * rather than each restating the other's mapping.
+ * rather than each restating the other's mapping. Since agy 1.6.1 every model
+ * these strings name is retired (issue #1486), so each of them lands on
+ * {@link RETIRED_ANTIGRAVITY_MODELS}' replacement, with the substitution naming
+ * the retired model the string decomposed to.
  */
 export const LEGACY_ANTIGRAVITY_DISPLAY_STRINGS: Readonly<
 	Record<string, { model: string; reasoning?: ReasoningLevel }>
@@ -375,6 +349,15 @@ export interface RetiredAntigravityModel {
 	fixedVariant?: string;
 }
 
+/** A retired tiered Gemini model whose slugs were `<id>-<level>`, re-pointed at today's default. */
+function retiredGeminiTier(id: string, levels: readonly ReasoningLevel[]): RetiredAntigravityModel {
+	return {
+		id,
+		replacedBy: 'gemini-4-hydrogen',
+		variantByReasoning: Object.fromEntries(levels.map((level) => [level, `${id}-${level}`])),
+	};
+}
+
 /**
  * Antigravity models `agy models` no longer lists — the *third* back-compat set,
  * and the one with teeth. The two above are strings agy stopped *printing* while
@@ -394,21 +377,32 @@ export interface RetiredAntigravityModel {
  * rather than quietly running a different model ({@link ModelLaunch.retiredModel}).
  *
  * Pick `replacedBy` as the nearest surviving model, so the reasoning level a
- * config already stores survives the hop: 3.5 Flash and 3.6 Flash expose the
- * same low/medium/high tiers. `tests/unit/harness/models.test.ts` holds that
- * requirement as a catalog invariant, so a future retirement can't be pointed at
- * a model with narrower tiers and reintroduce a failing launch.
+ * config already stores survives the hop: every tiered entry here offered a
+ * subset of low/medium/high, all of which Gemini 4 Hydrogen keeps, and a retired
+ * fixed-variant model (no reasoning) lands on the replacement's default tier.
+ * Point a retirement at a *live* model, never at another retired one — the
+ * migration is a single hop, and the substitution warning must name the model
+ * the config actually stored. `tests/unit/harness/models.test.ts` holds both
+ * requirements as catalog invariants, so a future retirement can't be pointed at
+ * a dead hop or at a model with narrower tiers and reintroduce a failing launch.
  */
 export const RETIRED_ANTIGRAVITY_MODELS: readonly RetiredAntigravityModel[] = [
+	// Withdrawn by agy 1.1.28 (issue #892). Its replacement, 3.6 Flash, was itself
+	// withdrawn by 1.6.1, so this entry points straight at today's replacement
+	// rather than chaining through a dead hop.
+	retiredGeminiTier('gemini-3.5-flash', ['low', 'medium', 'high']),
+	// Withdrawn by agy 1.6.1 (issue #1486): the whole earlier catalog.
+	retiredGeminiTier('gemini-3.8-flash', ['low', 'medium', 'high']),
+	retiredGeminiTier('gemini-3.7-flash', ['low', 'medium', 'high']),
+	retiredGeminiTier('gemini-3.6-flash', ['low', 'medium', 'high']),
+	retiredGeminiTier('gemini-3.1-pro', ['low', 'high']),
+	{ id: 'claude-sonnet-4.6', replacedBy: 'gemini-4-hydrogen', fixedVariant: 'claude-sonnet-4-6' },
 	{
-		id: 'gemini-3.5-flash',
-		replacedBy: 'gemini-3.6-flash',
-		variantByReasoning: {
-			low: 'gemini-3.5-flash-low',
-			medium: 'gemini-3.5-flash-medium',
-			high: 'gemini-3.5-flash-high',
-		},
+		id: 'claude-opus-4.6',
+		replacedBy: 'gemini-4-hydrogen',
+		fixedVariant: 'claude-opus-4-6-thinking',
 	},
+	{ id: 'gpt-oss-120b', replacedBy: 'gemini-4-hydrogen', fixedVariant: 'gpt-oss-120b-medium' },
 ];
 
 /**
@@ -498,8 +492,8 @@ export function migrateRetiredCodexModel(model: string): ModelSelection | null {
 
 /**
  * Whether a stored model value can *only* be an antigravity selection — a live
- * logical id (`gemini-3.6-flash`), one of today's combined slugs
- * (`gemini-3.6-flash-high`), a pre-1.1.5 display string, or a model the provider
+ * logical id (`gemini-4-hydrogen`), one of today's combined slugs
+ * (`gemini-4-hydrogen-high`), a pre-1.1.5 display string, or a model the provider
  * has retired. The three CLI catalogs share no id, so a value this recognizes
  * names no claude or codex model.
  *
@@ -507,7 +501,7 @@ export function migrateRetiredCodexModel(model: string): ModelSelection | null {
  * antigravity instead of falling through to the phase's coded default CLI (which
  * is `claude` for every phase): the config schema accepts such a value on a
  * `cli`-less target (`isKnownModel`, `src/config/schema.ts`), and without the pin
- * it would reach `claude --model gemini-3.6-flash` — a launch that can never
+ * it would reach `claude --model gemini-4-hydrogen` — a launch that can never
  * succeed, and, for a retired value, one that dispatches the withdrawn string the
  * retirement exists to keep out of a launch (issue #892).
  */
@@ -563,7 +557,7 @@ export function reasoningChoicesFor(cli: AgentCli, model: string): readonly Reas
 /**
  * Resolve a stored antigravity model value that isn't already a live logical id
  * into the `{ model, reasoning? }` selection it means. Recognizes today's
- * `agy models` slug (`gemini-3.6-flash-high`), the retired pre-1.1.5 display
+ * `agy models` slug (`gemini-4-hydrogen-high`), the retired pre-1.1.5 display
  * string (`"Gemini 3.6 Flash (High)"`) a legacy config may still carry, and a
  * retired model's id or slugs — which resolve to that model's live replacement
  * (`RETIRED_ANTIGRAVITY_MODELS`), tagged with `retiredFrom`. Returns `null` when

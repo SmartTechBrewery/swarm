@@ -754,7 +754,7 @@ describe('runAgentCli', () => {
 		const promise = runAgentCli(
 			createMockRunAgentCliOptions({
 				cli: 'antigravity',
-				model: 'gemini-3.8-flash',
+				model: 'gemini-4-hydrogen',
 				reasoning: 'high',
 				args: ['implement the thing'],
 			}),
@@ -764,7 +764,7 @@ describe('runAgentCli', () => {
 
 		const args = spawnMock.mock.calls[0][1] as string[];
 		expect(args).toContain('--model');
-		expect(args[args.indexOf('--model') + 1]).toBe('gemini-3.8-flash-high');
+		expect(args[args.indexOf('--model') + 1]).toBe('gemini-4-hydrogen-high');
 		expect(args).not.toContain('--effort');
 		expect(args.some((a) => a.startsWith('model_reasoning_effort'))).toBe(false);
 	});
@@ -784,12 +784,12 @@ describe('runAgentCli', () => {
 
 		// agy rejects the withdrawn slug outright, so the run must not carry it.
 		const args = spawnMock.mock.calls[0][1] as string[];
-		expect(args[args.indexOf('--model') + 1]).toBe('gemini-3.6-flash-high');
+		expect(args[args.indexOf('--model') + 1]).toBe('gemini-4-hydrogen-high');
 		expect(warn).toHaveBeenCalledWith(
 			'configured model is retired; launching its replacement',
 			expect.objectContaining({
 				retiredModel: 'gemini-3.5-flash',
-				model: 'gemini-3.6-flash-high',
+				model: 'gemini-4-hydrogen-high',
 			}),
 		);
 	});

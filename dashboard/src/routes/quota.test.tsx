@@ -108,6 +108,40 @@ describe('quota route', () => {
 		expect(screen.queryByText('Standard')).toBeNull();
 	});
 
+	// Issue #1486: agy 1.6.1 reports one Gemini group with a weekly window only — no
+	// Claude/GPT group and no 5-hour window — so the card shows that one window and
+	// no placeholder for the ones earlier builds sent.
+	it('renders the single weekly Antigravity window agy 1.6.1 reports', async () => {
+		const { container } = renderQuotaScreen([
+			{
+				workerId: 'worker-01',
+				workerName: 'builder-01',
+				cli: 'antigravity',
+				status: 'available',
+				source: 'live',
+				remainingPercentage: 98,
+				resetTime: '2026-12-28T16:12:25Z',
+				lastUpdated: new Date().toISOString(),
+				windows: [
+					{
+						name: 'Gemini Models — Weekly',
+						durationMins: 10080,
+						usedPercent: 2,
+						resetsAt: '2026-12-28T16:12:25Z',
+					},
+				],
+			},
+		]);
+
+		expect(await screen.findByText('Gemini Models — Weekly (7d)')).toBeTruthy();
+		expect(screen.getByText('98% remaining')).toBeTruthy();
+		expect(barColors(container)).toHaveLength(1);
+		expect(screen.queryByText(/5-hour/)).toBeNull();
+		expect(screen.queryByText(/Claude and GPT/)).toBeNull();
+		expect(screen.queryByText('No usage window data is available for this CLI.')).toBeNull();
+		expect(screen.queryByText('Rate Limit Exhaustion Detected')).toBeNull();
+	});
+
 	it('uses source slots as distinct keys when window metadata is absent', async () => {
 		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
 		renderQuotaScreen([

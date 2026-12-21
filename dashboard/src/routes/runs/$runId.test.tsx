@@ -2284,12 +2284,14 @@ describe('RecoverRunButton (issue #593)', () => {
 	// failed — the rebuilt dispatch payload carried no `modelOverride` at all.
 	it('carries a model-only edit on the popup’s own retry button, within the same CLI', async () => {
 		retryMutate.mockResolvedValue({ runId: 'run-1', status: 'retrying' });
-		openRecover(failedRun({ engine: 'antigravity', model: 'gemini-3.8-flash', reasoning: 'high' }));
+		openRecover(
+			failedRun({ engine: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'high' }),
+		);
 
 		// Untouched, the button is still the plain retry the run's status names.
 		expect(screen.getByRole('button', { name: /^retry now$/i })).toBeDefined();
 
-		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-3.7-flash' } });
+		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-helium' } });
 
 		// …and says so before it is clicked, rather than silently dropping the edit.
 		expect(screen.queryByRole('button', { name: /^retry now$/i })).toBeNull();
@@ -2299,7 +2301,7 @@ describe('RecoverRunButton (issue #593)', () => {
 			expect(retryMutate).toHaveBeenCalledWith({
 				runId: 'run-1',
 				cli: 'antigravity',
-				model: 'gemini-3.7-flash',
+				model: 'gemini-helium',
 				reasoning: 'high',
 			});
 		});
@@ -2314,7 +2316,7 @@ describe('RecoverRunButton (issue #593)', () => {
 			failedRun({
 				recovery: { state: 'preserved' },
 				engine: 'antigravity',
-				model: 'gemini-3.8-flash',
+				model: 'gemini-4-hydrogen',
 				reasoning: 'high',
 			}),
 		);
@@ -2338,12 +2340,12 @@ describe('RecoverRunButton (issue #593)', () => {
 			failedRun({
 				recovery: { state: 'preserved' },
 				engine: 'antigravity',
-				model: 'gemini-3.8-flash',
+				model: 'gemini-4-hydrogen',
 				reasoning: 'high',
 			}),
 		);
 
-		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-3.7-flash' } });
+		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-helium' } });
 
 		expect(screen.queryByRole('button', { name: /^resume$/i })).toBeNull();
 		expect(screen.getByRole('button', { name: /retry with these settings/i })).toBeDefined();
@@ -2357,12 +2359,12 @@ describe('RecoverRunButton (issue #593)', () => {
 			failedRun({
 				recovery: { state: 'blocked' },
 				engine: 'antigravity',
-				model: 'gemini-3.8-flash',
+				model: 'gemini-4-hydrogen',
 				reasoning: 'high',
 			}),
 		);
 
-		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-3.7-flash' } });
+		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-helium' } });
 
 		expect(screen.getByRole('button', { name: /recheck with these settings/i })).toBeDefined();
 	});
@@ -2375,13 +2377,13 @@ describe('RecoverRunButton (issue #593)', () => {
 			failedRun({
 				recovery: { state: 'preserved' },
 				engine: 'antigravity',
-				model: 'gemini-3.8-flash',
+				model: 'gemini-4-hydrogen',
 				reasoning: 'high',
 			}),
 		);
 
-		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-3.7-flash' } });
-		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-3.8-flash' } });
+		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-helium' } });
+		fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gemini-4-hydrogen' } });
 
 		fireEvent.click(screen.getByRole('button', { name: /^resume$/i }));
 

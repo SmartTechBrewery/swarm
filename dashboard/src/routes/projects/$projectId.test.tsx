@@ -403,7 +403,8 @@ describe('PhaseConfigRow', () => {
 			</table>,
 		);
 
-		expect(screen.getByText('Antigravity • Gemini 3.6 Flash')).toBeDefined();
+		// 3.6 Flash is retired (issue #1486), so the row names its replacement.
+		expect(screen.getByText('Antigravity • Gemini 4 Hydrogen')).toBeDefined();
 	});
 
 	it('falls back to "Coded default" when the phase overrides nothing', () => {
@@ -721,26 +722,29 @@ describe('PhaseSettingsDetail — model targets', () => {
 			'antigravity',
 		);
 		expect((screen.getByLabelText('Model, target 1') as HTMLSelectElement).value).toBe(
-			'gemini-3.6-flash',
+			'gemini-4-hydrogen',
 		);
 		expect((screen.getByLabelText('Reasoning, target 1') as HTMLSelectElement).value).toBe('high');
 	});
 
-	it('offers the live Antigravity models, and shows a retired one as its replacement', () => {
-		renderDetail({ cli: 'antigravity', model: 'gemini-3.5-flash', reasoning: 'high' });
+	it('offers exactly the agy 1.6.1 models, and shows a retired one as its replacement', () => {
+		renderDetail({ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' });
 
-		const models = Array.from(
-			(screen.getByLabelText('Model, target 1') as HTMLSelectElement).options,
-		).map((option) => option.text);
-		expect(models).toContain('Gemini 3.8 Flash');
-		expect(models).toContain('Gemini 3.7 Flash');
-		// Retired by the provider (issue #892) — never offered, and the stored
-		// selection reads as the replacement rather than as an empty selector.
-		expect(models).not.toContain('Gemini 3.5 Flash');
-		expect((screen.getByLabelText('Model, target 1') as HTMLSelectElement).value).toBe(
-			'gemini-3.6-flash',
-		);
-		expect((screen.getByLabelText('Reasoning, target 1') as HTMLSelectElement).value).toBe('high');
+		const modelSelect = screen.getByLabelText('Model, target 1') as HTMLSelectElement;
+		const models = Array.from(modelSelect.options)
+			.filter((option) => option.value)
+			.map((option) => option.text);
+		// Retired by the provider (issues #892, #1486) — never offered, and the
+		// stored selection reads as the replacement rather than as an empty selector.
+		expect(models).toEqual(['Gemini 4 Hydrogen', 'Gemini Helium']);
+		expect(modelSelect.value).toBe('gemini-4-hydrogen');
+		const reasoningSelect = screen.getByLabelText('Reasoning, target 1') as HTMLSelectElement;
+		expect(reasoningSelect.value).toBe('high');
+		expect(
+			Array.from(reasoningSelect.options)
+				.filter((option) => option.value)
+				.map((option) => option.value),
+		).toEqual(['low', 'medium', 'high', 'xhigh']);
 	});
 
 	it('shows a retired Antigravity model stored without a cli on its pinned CLI', () => {
@@ -754,7 +758,7 @@ describe('PhaseSettingsDetail — model targets', () => {
 			'antigravity',
 		);
 		expect(model.disabled).toBe(false);
-		expect(model.value).toBe('gemini-3.6-flash');
+		expect(model.value).toBe('gemini-4-hydrogen');
 		expect((screen.getByLabelText('Reasoning, target 1') as HTMLSelectElement).value).toBe('high');
 	});
 

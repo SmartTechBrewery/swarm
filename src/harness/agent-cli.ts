@@ -43,7 +43,7 @@ export type AgentCli = z.infer<typeof AgentCliSchema>;
 
 /**
  * Human-readable "cli (model, reasoning)" label for a phase's start-of-run log
- * line, e.g. `antigravity (gemini-3.6-flash, high)` or `claude (sonnet)`. Omits
+ * line, e.g. `antigravity (gemini-4-hydrogen, high)` or `claude (sonnet)`. Omits
  * the parens entirely when no model override is set, rather than naming the
  * CLI's own default — the harness never queries what that default resolves to
  * (see `model` on {@link RunAgentCliOptions}), so there's nothing accurate to
@@ -173,14 +173,18 @@ const KILL_GRACE_MS = 5_000;
  * How much slack `agy --print-timeout` gets over SWARM's own `timeoutMs`, so
  * the harness's timer is the one that fires (issue #999).
  *
- * `agy --help`: `--print-timeout  Timeout for print mode wait (default 5m0s)`.
- * That self-cap is applied whether or not SWARM sets a budget, and it is *not*
- * an error: agy prints whatever the turn produced so far, emits
+ * `agy --help` on the builds this was observed on (1.1.5 onward; 1.6.1 differs,
+ * below): `--print-timeout  Timeout for print mode wait (default 5m0s)`. On
+ * those builds that self-cap is applied whether or not SWARM sets a budget, and
+ * it is *not* an error: agy prints whatever the turn produced so far, emits
  * `print timeout after 5m0s with turn in progress; returning partial output` on
  * stderr, and exits 0. Confirmed live on 2026-09-15 — four `resolve-conflicts`
  * runs configured for far longer all died at exactly 5 minutes on work that
  * takes ~4.3 minutes, while the same phase on `claude` (which declares no
- * timeout flag of its own, nor does `codex exec`) finished.
+ * timeout flag of its own, nor does `codex exec`) finished. agy 1.6.1 dropped
+ * the hidden cap (`Optional time limit for print mode; 0 waits until the turn
+ * completes (default 0s)`, issue #1486), but SWARM still passes its budget:
+ * workers may run an older build, and the explicit limit is correct on both.
  *
  * Passing the budget *exactly* would leave two deadlines racing at the same
  * instant, and agy winning that race reports a truncated run as a success. A
@@ -369,7 +373,7 @@ export interface RunAgentCliOptions {
 	providerArgs?: string[];
 	/**
 	 * Logical model for this session (`src/harness/models.ts`) — `claude`/`codex`
-	 * aliases/ids, or an antigravity logical id (`gemini-3.6-flash`). The harness
+	 * aliases/ids, or an antigravity logical id (`gemini-4-hydrogen`). The harness
 	 * resolves it plus {@link reasoning} into the concrete launch args via
 	 * `resolveModelLaunch`: `claude`/`codex` get `--model <id>`, antigravity gets
 	 * `--model "<combined variant>"`. Omit to run on the CLI's own default.

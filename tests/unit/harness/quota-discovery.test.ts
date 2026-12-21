@@ -102,6 +102,34 @@ const AGY_QUOTA_ANSWER = JSON.stringify({
 	},
 });
 
+/**
+ * The real `agy --output-format json -p "/quota"` answer from agy 1.6.1 (issue
+ * #1486): one `Gemini Models` group carrying only a weekly bucket — no
+ * Claude/GPT group, since 1.6.1 serves Gemini alone, and no 5-hour window.
+ */
+const AGY_161_QUOTA_ANSWER = JSON.stringify({
+	command: {
+		name: 'usage',
+		data: {
+			groups: [
+				{
+					name: 'Gemini Models',
+					description: 'Models within this group: Gemini Helium, Gemini Hydrogen',
+					buckets: [
+						{
+							id: 'gemini-weekly',
+							name: 'Weekly Limit Remaining',
+							window: 'weekly',
+							remaining_fraction: 0.98,
+							reset_time: '2026-12-28T16:12:25Z',
+						},
+					],
+				},
+			],
+		},
+	},
+});
+
 /** The real `/credits` answer — a spent account, reporting a zero balance. */
 const AGY_CREDITS_ANSWER = JSON.stringify({
 	command: {
@@ -466,6 +494,27 @@ describe('quota-discovery', () => {
 			// tracks the tightest window rather than whichever group came first.
 			expect(result?.remainingPercentage).toBe(98);
 			expect(result?.resetTime).toBe('2026-08-18T09:20:47Z');
+		});
+
+		it('reports the single weekly window agy 1.6.1 sends, and nothing else (issue #1486)', async () => {
+			mockAgy({ quota: AGY_161_QUOTA_ANSWER });
+
+			const result = await queryAntigravityQuota();
+
+			expect(result?.status).toBe('available');
+			expect(result?.error).toBeUndefined();
+			// Exactly the one window reported — no placeholder for the 5-hour window or
+			// the Claude/GPT group earlier builds sent.
+			expect(result?.windows).toEqual([
+				{
+					name: 'Gemini Models — Weekly',
+					durationMins: 10080,
+					usedPercent: 2,
+					resetsAt: '2026-12-28T16:12:25Z',
+				},
+			]);
+			expect(result?.remainingPercentage).toBe(98);
+			expect(result?.resetTime).toBe('2026-12-28T16:12:25Z');
 		});
 
 		it('surfaces a zero credit balance as zero rather than as missing data', async () => {
