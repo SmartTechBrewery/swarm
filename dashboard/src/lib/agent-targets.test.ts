@@ -25,17 +25,27 @@ describe('toTargetList', () => {
 	});
 
 	it('splits a legacy combined antigravity model into a logical id plus reasoning', () => {
+		expect(toTargetList({ cli: 'antigravity', model: 'gemini-helium-high' })).toEqual([
+			{ cli: 'antigravity', model: 'gemini-helium', reasoning: 'high' },
+		]);
+		// A display string naming a since-retired model lands on its replacement.
 		expect(toTargetList({ cli: 'antigravity', model: 'Gemini 3.6 Flash (High)' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'high' },
 		]);
 	});
 
-	it('reads a retired antigravity model as its live replacement (issue #892)', () => {
+	it('reads a retired antigravity model as its live replacement (issues #892, #1486)', () => {
 		expect(toTargetList({ cli: 'antigravity', model: 'gemini-3.5-flash' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen' },
 		]);
 		expect(toTargetList({ cli: 'antigravity', model: 'gemini-3.5-flash-low' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'low' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'low' },
+		]);
+		expect(
+			toTargetList({ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' }),
+		).toEqual([{ cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'high' }]);
+		expect(toTargetList({ cli: 'antigravity', model: 'claude-sonnet-4.6' })).toEqual([
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen' },
 		]);
 	});
 
@@ -44,13 +54,13 @@ describe('toTargetList', () => {
 		// parse (issue #892); mirror it here, or the screen shows no CLI chosen and a
 		// disabled Model selector for a phase that runs on antigravity.
 		expect(toTargetList({ model: 'gemini-3.5-flash' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen' },
 		]);
 		expect(toTargetList({ model: 'Gemini 3.5 Flash (High)' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'high' },
 		]);
-		expect(toTargetList({ model: 'gemini-3.8-flash' })).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.8-flash' },
+		expect(toTargetList({ model: 'gemini-helium' })).toEqual([
+			{ cli: 'antigravity', model: 'gemini-helium' },
 		]);
 	});
 
@@ -73,15 +83,15 @@ describe('toTargetList', () => {
 	it('normalizes every target of a stored list and keeps its order', () => {
 		const config: AgentConfig = {
 			cli: 'antigravity',
-			model: 'gemini-3.1-pro',
+			model: 'gemini-helium',
 			reasoning: 'low',
 			targets: [
-				{ cli: 'antigravity', model: 'Gemini 3.1 Pro (Low)' },
+				{ cli: 'antigravity', model: 'gemini-helium-low' },
 				{ cli: 'codex', model: 'gpt-5.6-terra', reasoning: 'high' },
 			],
 		};
 		expect(toTargetList(config)).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.1-pro', reasoning: 'low' },
+			{ cli: 'antigravity', model: 'gemini-helium', reasoning: 'low' },
 			{ cli: 'codex', model: 'gpt-5.6-terra', reasoning: 'high' },
 		]);
 	});
@@ -247,7 +257,9 @@ describe('areTargetsDirty', () => {
 	it('compares a legacy single selection against its one-element list', () => {
 		const legacy: AgentConfig = { cli: 'antigravity', model: 'Gemini 3.6 Flash (High)' };
 		expect(areTargetsDirty(toTargetList(legacy), legacy)).toBe(false);
-		expect(areTargetsDirty([{ cli: 'antigravity', model: 'gemini-3.6-flash' }], legacy)).toBe(true);
+		expect(areTargetsDirty([{ cli: 'antigravity', model: 'gemini-4-hydrogen' }], legacy)).toBe(
+			true,
+		);
 	});
 
 	it('ignores rows that select nothing on either side', () => {

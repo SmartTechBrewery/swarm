@@ -547,7 +547,7 @@ phase_agents_set { projectId: "acme", phase: "planning",
   targets: [{ cli: "claude", model: "opus", reasoning: "high" },
             { cli: "codex", model: "gpt-5.5" }],
   reason: "Plan on Opus first, Codex as fallback", dryRun: true }
-  → preview: { before: [{ cli: "antigravity", model: "gemini-3.6-flash" }, …],
+  → preview: { before: [{ cli: "antigravity", model: "gemini-4-hydrogen" }, …],
                after:  [{ cli: "claude", model: "opus", reasoning: "high" },
                         { cli: "codex", model: "gpt-5.5" }] }
 phase_agents_set { …the same…, dryRun: false }

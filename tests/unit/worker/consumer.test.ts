@@ -2771,7 +2771,8 @@ describe('processJob', () => {
 
 	it("resolves the project's per-phase agent override (cli/model/reasoning) for the dispatch", async () => {
 		const projectWithAgents = createMockProjectConfig({
-			// Legacy combined string migrates to logical model + reasoning (issue #180).
+			// Legacy combined string migrates to logical model + reasoning (issue #180),
+			// and its retired model onto the live replacement (issue #1486).
 			agents: { planning: { cli: 'antigravity', model: 'Gemini 3.6 Flash (High)' } },
 		});
 		projectLookup = () => projectWithAgents;
@@ -2782,7 +2783,7 @@ describe('processJob', () => {
 
 		expect(resolvedTarget()).toMatchObject({
 			engine: 'antigravity',
-			model: 'gemini-3.6-flash',
+			model: 'gemini-4-hydrogen',
 			reasoning: 'high',
 		});
 	});
@@ -9479,8 +9480,9 @@ describe('processJob', () => {
 					workItemTitle: workItem.title,
 					workItemUrl: workItem.url,
 					prNumber: undefined,
-					// Legacy combined string normalized to logical model + reasoning (issue #180).
-					model: 'gemini-3.6-flash',
+					// Legacy combined string normalized to logical model + reasoning (issue #180),
+					// its retired model re-pointed at the replacement (issue #1486).
+					model: 'gemini-4-hydrogen',
 					reasoning: 'high',
 					jobPayload: expect.any(Object),
 				}),

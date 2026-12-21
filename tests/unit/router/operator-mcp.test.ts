@@ -2917,7 +2917,7 @@ describe('operator MCP — phase_agents_reorder and phase_agents_restore', () =>
 describe('operator MCP — phase_agents_set', () => {
 	const CODEX = { cli: 'codex' as const, model: 'gpt-5.6-sol', reasoning: 'high' as const };
 	const CLAUDE = { cli: 'claude' as const, model: 'opus' };
-	const AGY = { cli: 'antigravity' as const, model: 'gemini-3.6-flash' };
+	const AGY = { cli: 'antigravity' as const, model: 'gemini-4-hydrogen' };
 	const OTHER_PHASES = {
 		defaults: { claude: 'sonnet' },
 		review: { targets: [CLAUDE], cli: 'claude' as const, model: 'opus', timeoutMs: 20 * 60 * 1000 },

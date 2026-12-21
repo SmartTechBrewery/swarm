@@ -65,9 +65,10 @@ import {
 /**
  * A model value is known when it's a logical id for its CLI (or the union, when
  * `cli` is omitted). Antigravity additionally accepts its combined `agy models`
- * slugs (`gemini-3.6-flash-high`), the retired pre-1.1.5 display strings
+ * slugs (`gemini-4-hydrogen-high`), the retired pre-1.1.5 display strings
  * (`"Gemini 3.6 Flash (High)"`) previous configs stored, and the id/slugs of a
- * model the *provider* has since retired (`gemini-3.5-flash`, issue #892) — so
+ * model the *provider* has since retired (`gemini-3.5-flash`, issue #892; the
+ * whole pre-1.6.1 catalog, issue #1486) — so
  * all three validate unchanged and are normalized to a live logical id +
  * reasoning on parse. Codex accepts the ids of the models *it* has retired
  * (`gpt-5.4`, `gpt-5.4-mini`, issue #893), normalized the same way.
@@ -202,7 +203,7 @@ export const CredentialsSchema = z
  * `model`, when given, must be a *logical* model id for its CLI per
  * `AGENT_MODELS` (`src/harness/models.ts`) — `claude`'s aliases (`sonnet`, …),
  * `codex`'s short ids (`gpt-5.6-sol`, …), or an antigravity logical id
- * (`gemini-3.6-flash`, …). When `cli` is omitted, `model` is checked against the
+ * (`gemini-4-hydrogen`, …). When `cli` is omitted, `model` is checked against the
  * union of all lists — and a value only one non-default catalog can claim pins
  * that CLI on parse, since the coded default CLI it would otherwise run on is
  * `claude` (`pinnedCliForModel`, `src/harness/models.ts`: every antigravity value
@@ -210,7 +211,8 @@ export const CredentialsSchema = z
  * antigravity string (`"Gemini 3.6 Flash (High)"`) from a pre-#180 config is
  * accepted and normalized on parse into the logical id plus its `reasoning`
  * level, so it keeps launching that exact variant; a stored model the provider
- * has retired — antigravity's `gemini-3.5-flash` (issue #892) or codex's
+ * has retired — antigravity's `gemini-3.5-flash` (issue #892) and every model
+ * agy 1.6.1 withdrew (`gemini-3.6-flash`, `claude-sonnet-4.6`, …, issue #1486) or codex's
  * `gpt-5.4`/`gpt-5.4-mini` (issue #893) — is likewise accepted and normalized
  * onto the live replacement, keeping its reasoning level.
  *

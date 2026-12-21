@@ -883,7 +883,7 @@ describe('ProjectRecordSchema', () => {
 		const project = createMockProjectConfig({
 			agents: {
 				planning: { cli: 'claude', model: 'sonnet' },
-				implementation: { cli: 'antigravity', model: 'Gemini 3.6 Flash (High)' },
+				implementation: { cli: 'antigravity', model: 'gemini-helium-high' },
 				review: { cli: 'codex', model: 'gpt-5.6-sol' },
 			},
 		});
@@ -891,13 +891,13 @@ describe('ProjectRecordSchema', () => {
 		// (issue #342); the top-level fields stay the highest-priority target.
 		expect(project.agents).toEqual({
 			planning: { cli: 'claude', model: 'sonnet', targets: [{ cli: 'claude', model: 'sonnet' }] },
-			// The legacy combined antigravity string migrates losslessly to logical
-			// model + reasoning (issue #180).
+			// The combined antigravity slug migrates losslessly to logical model +
+			// reasoning (issue #180).
 			implementation: {
 				cli: 'antigravity',
-				model: 'gemini-3.6-flash',
+				model: 'gemini-helium',
 				reasoning: 'high',
-				targets: [{ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' }],
+				targets: [{ cli: 'antigravity', model: 'gemini-helium', reasoning: 'high' }],
 			},
 			review: {
 				cli: 'codex',
@@ -907,43 +907,61 @@ describe('ProjectRecordSchema', () => {
 		});
 	});
 
-	it('accepts every live Flash tier via the normal cli/model/reasoning path', () => {
-		for (const model of ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash']) {
+	it('accepts every live antigravity model via the normal cli/model/reasoning path', () => {
+		for (const model of ['gemini-4-hydrogen', 'gemini-helium']) {
 			const project = createMockProjectConfig({
-				agents: { planning: { cli: 'antigravity', model, reasoning: 'high' } },
+				agents: { planning: { cli: 'antigravity', model, reasoning: 'xhigh' } },
 			});
 			expect(project.agents?.planning).toEqual({
 				cli: 'antigravity',
 				model,
-				reasoning: 'high',
-				targets: [{ cli: 'antigravity', model, reasoning: 'high' }],
+				reasoning: 'xhigh',
+				targets: [{ cli: 'antigravity', model, reasoning: 'xhigh' }],
 			});
 		}
 	});
 
-	it('keeps a config stored on the retired antigravity model loading, on its replacement', () => {
+	it('keeps a config stored on a retired antigravity model loading, on its replacement', () => {
 		// `gemini-3.5-flash` was SWARM's coded default when agy withdrew it (issue
-		// #892). Rejecting the stored value would take the whole project config —
-		// and the dashboard's Agent Configuration with it — down.
-		for (const stored of ['gemini-3.5-flash', 'gemini-3.5-flash-high', 'Gemini 3.5 Flash (High)']) {
+		// #892), and `gemini-3.6-flash` was when agy 1.6.1 withdrew the whole earlier
+		// catalog (issue #1486). Rejecting the stored value would take the whole
+		// project config — and the dashboard's Agent Configuration with it — down.
+		const cases: [stored: string, reasoning?: string][] = [
+			['gemini-3.5-flash'],
+			['gemini-3.5-flash-high', 'high'],
+			['Gemini 3.5 Flash (High)', 'high'],
+			['gemini-3.6-flash'],
+			['gemini-3.8-flash-low', 'low'],
+			['Gemini 3.1 Pro (Low)', 'low'],
+			// Fixed-variant models carried no level, so they land on the default.
+			['claude-sonnet-4.6'],
+			['claude-opus-4-6-thinking'],
+			['GPT-OSS 120B (Medium)'],
+		];
+		for (const [stored, reasoning] of cases) {
 			const project = createMockProjectConfig({
 				agents: { planning: { cli: 'antigravity', model: stored } },
 			});
-			expect(project.agents?.planning).toEqual({
+			// Only the combined strings carried a level; a bare id keeps none, so it
+			// lands on the replacement's own default.
+			const expected = {
 				cli: 'antigravity',
-				model: 'gemini-3.6-flash',
-				// Only the combined strings carried a level; the bare id keeps none, so
-				// it lands on the replacement's own default.
-				...(stored === 'gemini-3.5-flash' ? {} : { reasoning: 'high' }),
-				targets: [
-					{
-						cli: 'antigravity',
-						model: 'gemini-3.6-flash',
-						...(stored === 'gemini-3.5-flash' ? {} : { reasoning: 'high' }),
-					},
-				],
-			});
+				model: 'gemini-4-hydrogen',
+				...(reasoning ? { reasoning } : {}),
+			};
+			expect(project.agents?.planning, stored).toEqual({ ...expected, targets: [expected] });
 		}
+	});
+
+	it('carries a stored level from a retired model onto the replacement', () => {
+		const project = createMockProjectConfig({
+			agents: { planning: { cli: 'antigravity', model: 'gemini-3.1-pro', reasoning: 'high' } },
+		});
+		expect(project.agents?.planning).toMatchObject({
+			cli: 'antigravity',
+			model: 'gemini-4-hydrogen',
+			reasoning: 'high',
+		});
 	});
 
 	it('pins antigravity on a stored target that names one of its models but no cli', () => {
@@ -953,14 +971,14 @@ describe('ProjectRecordSchema', () => {
 		// very string the retirement exists to keep out of a launch, with no
 		// substitution warning. Only antigravity has these ids, so the CLI is pinned.
 		const cases: [stored: string, model: string, reasoning?: string][] = [
-			['gemini-3.5-flash', 'gemini-3.6-flash'],
-			['gemini-3.5-flash-high', 'gemini-3.6-flash', 'high'],
-			['Gemini 3.5 Flash (Medium)', 'gemini-3.6-flash', 'medium'],
+			['gemini-3.5-flash', 'gemini-4-hydrogen'],
+			['gemini-3.5-flash-high', 'gemini-4-hydrogen', 'high'],
+			['Gemini 3.5 Flash (Medium)', 'gemini-4-hydrogen', 'medium'],
+			['claude-sonnet-4-6', 'gemini-4-hydrogen'],
 			// A live value takes the same pin — the misroute was never specific to a
 			// retired model, only most damaging there.
-			['gemini-3.8-flash', 'gemini-3.8-flash'],
-			['gemini-3.6-flash-low', 'gemini-3.6-flash', 'low'],
-			['claude-sonnet-4-6', 'claude-sonnet-4.6'],
+			['gemini-helium', 'gemini-helium'],
+			['gemini-4-hydrogen-low', 'gemini-4-hydrogen', 'low'],
 		];
 		for (const [stored, model, reasoning] of cases) {
 			const project = createMockProjectConfig({
@@ -983,7 +1001,7 @@ describe('ProjectRecordSchema', () => {
 			const cli = planning?.cli ?? 'claude';
 			expect(cli).toBe('antigravity');
 			const launch = resolveModelLaunch(cli, planning?.model, planning?.reasoning);
-			expect(launch.model).not.toMatch(/^gemini-3\.5-flash/);
+			expect(launch.model).not.toMatch(/^gemini-3\./);
 			expect(ANTIGRAVITY_MODEL_SLUGS).toContain(launch.model);
 			// The substitution already happened on parse, so the launch itself sees a
 			// live model and reports none — the same as for a target that names `cli`.
@@ -1001,13 +1019,21 @@ describe('ProjectRecordSchema', () => {
 		});
 	});
 
-	it('keeps a per-CLI default stored on the retired antigravity model loading', () => {
+	it('keeps a per-CLI default stored on a retired antigravity model loading', () => {
 		// `AgentDefaultsSchema` stores the string as-is, so this one is accepted by
 		// `isKnownModel` rather than migrated on parse; the launch migrates it.
-		const project = createMockProjectConfig({
-			agents: { defaults: { antigravity: 'gemini-3.5-flash' } },
-		});
-		expect(project.agents?.defaults).toEqual({ antigravity: 'gemini-3.5-flash' });
+		for (const stored of ['gemini-3.5-flash', 'gemini-3.6-flash', 'gpt-oss-120b']) {
+			const project = createMockProjectConfig({
+				agents: { defaults: { antigravity: stored } },
+			});
+			expect(project.agents?.defaults).toEqual({ antigravity: stored });
+			const launch = resolveModelLaunch('antigravity', stored, undefined);
+			expect(launch).toEqual({
+				model: 'gemini-4-hydrogen-medium',
+				providerArgs: [],
+				retiredModel: stored,
+			});
+		}
 	});
 
 	it('accepts the new GPT-6 codex model at its full range, ultra included', () => {
@@ -1106,20 +1132,18 @@ describe('ProjectRecordSchema', () => {
 	});
 
 	it('rejects a reasoning level the selected model does not support', () => {
-		// Antigravity Gemini 3.1 Pro exposes only low/high — medium is invalid.
+		// Antigravity models stop at xhigh — max is invalid.
 		expect(() =>
 			createMockProjectConfig({
-				agents: { planning: { cli: 'antigravity', model: 'gemini-3.1-pro', reasoning: 'medium' } },
+				agents: { planning: { cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'max' } },
 			}),
 		).toThrow(/reasoning/);
 	});
 
-	it('rejects a reasoning level on a single-variant model with no choices', () => {
+	it('rejects a reasoning level on a model with no choices', () => {
 		expect(() =>
 			createMockProjectConfig({
-				agents: {
-					planning: { cli: 'antigravity', model: 'claude-sonnet-4.6', reasoning: 'high' },
-				},
+				agents: { planning: { cli: 'claude', model: 'haiku', reasoning: 'high' } },
 			}),
 		).toThrow(/reasoning/);
 	});
@@ -1359,12 +1383,13 @@ describe('AgentConfigSchema targets (issue #342)', () => {
 			cli: 'antigravity',
 			model: 'Gemini 3.6 Flash (High)',
 		});
+		// 3.6 Flash is itself retired (issue #1486), so both hops compose.
 		expect(agent.targets).toEqual([
-			{ cli: 'antigravity', model: 'gemini-3.6-flash', reasoning: 'high' },
+			{ cli: 'antigravity', model: 'gemini-4-hydrogen', reasoning: 'high' },
 		]);
 		expect(agent).toMatchObject({
 			cli: 'antigravity',
-			model: 'gemini-3.6-flash',
+			model: 'gemini-4-hydrogen',
 			reasoning: 'high',
 		});
 	});

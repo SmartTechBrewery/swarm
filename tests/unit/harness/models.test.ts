@@ -110,13 +110,20 @@ describe('reasoningChoicesFor', () => {
 		expect(capabilityFor('claude', 'haiku')?.defaultReasoning).toBeNull();
 	});
 
-	it('exposes the per-model antigravity tiers, empty for single-variant models', () => {
-		for (const flash of ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash']) {
-			expect(reasoningChoicesFor('antigravity', flash)).toEqual(['low', 'medium', 'high']);
+	it('offers exactly the agy 1.6.1 models, each with low through xhigh (issue #1486)', () => {
+		// Hydrogen first: it is the coded default, so the selector opens on it.
+		expect(ANTIGRAVITY_MODELS).toEqual(['gemini-4-hydrogen', 'gemini-helium']);
+		expect(capabilityFor('antigravity', 'gemini-4-hydrogen')?.label).toBe('Gemini 4 Hydrogen');
+		expect(capabilityFor('antigravity', 'gemini-helium')?.label).toBe('Gemini Helium');
+		for (const model of ANTIGRAVITY_MODELS) {
+			expect(reasoningChoicesFor('antigravity', model), model).toEqual([
+				'low',
+				'medium',
+				'high',
+				'xhigh',
+			]);
+			expect(capabilityFor('antigravity', model)?.defaultReasoning, model).toBe('medium');
 		}
-		expect(reasoningChoicesFor('antigravity', 'gemini-3.1-pro')).toEqual(['low', 'high']);
-		expect(reasoningChoicesFor('antigravity', 'claude-sonnet-4.6')).toEqual([]);
-		expect(reasoningChoicesFor('antigravity', 'gpt-oss-120b')).toEqual([]);
 	});
 
 	it('returns an empty list for an unknown model', () => {
@@ -156,75 +163,81 @@ describe('resolveModelLaunch', () => {
 	});
 
 	it('folds antigravity reasoning into the combined --model slug, no flag', () => {
-		expect(resolveModelLaunch('antigravity', 'gemini-3.8-flash', 'high')).toEqual({
-			model: 'gemini-3.8-flash-high',
+		expect(resolveModelLaunch('antigravity', 'gemini-4-hydrogen', 'high')).toEqual({
+			model: 'gemini-4-hydrogen-high',
 			providerArgs: [],
 		});
 	});
 
-	it('folds each live Flash tier’s reasoning into its exact agy --model slug', () => {
-		// 3.7 and 3.8 Flash are the tiers agy 1.1.28 added (issue #892); 3.6 is the
-		// one that was already here, re-checked against the same `agy models`.
-		for (const version of ['3.8', '3.7', '3.6']) {
-			expect(resolveModelLaunch('antigravity', `gemini-${version}-flash`, 'low').model).toBe(
-				`gemini-${version}-flash-low`,
-			);
-			expect(resolveModelLaunch('antigravity', `gemini-${version}-flash`, 'high').model).toBe(
-				`gemini-${version}-flash-high`,
-			);
+	it('emits only the slugs `agy models` lists on agy 1.6.1 (issue #1486)', () => {
+		// The full set agy 1.6.1 serves, verbatim. A slug outside it is rejected in
+		// print mode before a turn runs, so this pins every launch target.
+		const agy161 = [
+			'gemini-helium-high',
+			'gemini-helium-xhigh',
+			'gemini-helium-medium',
+			'gemini-helium-low',
+			'gemini-4-hydrogen-high',
+			'gemini-4-hydrogen-xhigh',
+			'gemini-4-hydrogen-medium',
+			'gemini-4-hydrogen-low',
+		];
+		expect([...ANTIGRAVITY_MODEL_SLUGS].sort()).toEqual([...agy161].sort());
+		const launched = new Set<string>();
+		for (const model of ANTIGRAVITY_MODELS) {
+			launched.add(resolveModelLaunch('antigravity', model, undefined).model);
+			for (const level of reasoningChoicesFor('antigravity', model)) {
+				launched.add(resolveModelLaunch('antigravity', model, level).model);
+			}
 		}
+		expect([...launched].sort()).toEqual([...agy161].sort());
 	});
 
 	it('falls back to the antigravity model default slug when reasoning is omitted', () => {
-		expect(resolveModelLaunch('antigravity', 'gemini-3.6-flash', undefined).model).toBe(
-			'gemini-3.6-flash-medium',
-		);
-	});
-
-	it('uses the fixed slug for a single-variant antigravity model', () => {
-		expect(resolveModelLaunch('antigravity', 'claude-sonnet-4.6', undefined).model).toBe(
-			'claude-sonnet-4-6',
+		// What an unconfigured Antigravity phase launches: the coded default model at
+		// its default tier.
+		expect(
+			resolveModelLaunch('antigravity', DEFAULT_MODEL_PER_CLI.antigravity, undefined).model,
+		).toBe('gemini-4-hydrogen-medium');
+		expect(resolveModelLaunch('antigravity', 'gemini-helium', undefined).model).toBe(
+			'gemini-helium-medium',
 		);
 	});
 
 	it('re-emits a slug already in model verbatim', () => {
-		expect(resolveModelLaunch('antigravity', 'gemini-3.6-flash-high', undefined)).toEqual({
-			model: 'gemini-3.6-flash-high',
+		expect(resolveModelLaunch('antigravity', 'gemini-helium-xhigh', undefined)).toEqual({
+			model: 'gemini-helium-xhigh',
 			providerArgs: [],
 		});
 	});
 
 	it('translates a retired display string to today’s slug (back-compat)', () => {
 		expect(resolveModelLaunch('antigravity', 'Gemini 3.1 Pro (High)', undefined)).toEqual({
-			model: 'gemini-3.1-pro-high',
+			model: 'gemini-4-hydrogen-high',
 			providerArgs: [],
+			retiredModel: 'gemini-3.1-pro',
 		});
 	});
 
 	it('fails visibly when an antigravity model has no variant for the requested reasoning', () => {
-		// Gemini 3.1 Pro exposes only low/high — medium maps to no real variant.
-		expect(() => resolveModelLaunch('antigravity', 'gemini-3.1-pro', 'medium')).toThrow(/variant/);
+		// Neither live model offers `max` — it maps to no real variant.
+		expect(() => resolveModelLaunch('antigravity', 'gemini-4-hydrogen', 'max')).toThrow(/variant/);
 	});
 });
 
 describe('splitAntigravityModel / normalizeModelSelection', () => {
 	it('decomposes both slugs and retired display strings into a logical id + reasoning', () => {
-		expect(splitAntigravityModel('gemini-3.6-flash-high')).toEqual({
-			model: 'gemini-3.6-flash',
-			reasoning: 'high',
+		expect(splitAntigravityModel('gemini-4-hydrogen-xhigh')).toEqual({
+			model: 'gemini-4-hydrogen',
+			reasoning: 'xhigh',
 		});
-		expect(splitAntigravityModel('claude-opus-4-6-thinking')).toEqual({
-			model: 'claude-opus-4.6',
-		});
-		expect(splitAntigravityModel('Gemini 3.6 Flash (Low)')).toEqual({
-			model: 'gemini-3.6-flash',
+		expect(splitAntigravityModel('gemini-helium-low')).toEqual({
+			model: 'gemini-helium',
 			reasoning: 'low',
 		});
-		expect(splitAntigravityModel('Claude Opus 4.6 (Thinking)')).toEqual({
-			model: 'claude-opus-4.6',
-		});
 		// A live logical id is already the shape callers want — nothing to resolve.
-		expect(splitAntigravityModel('gemini-3.6-flash')).toBeNull();
+		expect(splitAntigravityModel('gemini-4-hydrogen')).toBeNull();
+		expect(splitAntigravityModel('gemini-helium')).toBeNull();
 	});
 
 	it('does not treat an Object.prototype name as a recognized display string', () => {
@@ -243,9 +256,17 @@ describe('splitAntigravityModel / normalizeModelSelection', () => {
 	});
 
 	it('normalizes legacy/retired values, leaving live selections untouched', () => {
+		expect(normalizeModelSelection('antigravity', 'gemini-helium-high')).toEqual({
+			model: 'gemini-helium',
+			reasoning: 'high',
+		});
 		expect(normalizeModelSelection('antigravity', 'Gemini 3.6 Flash (Low)')).toEqual({
-			model: 'gemini-3.6-flash',
+			model: 'gemini-4-hydrogen',
 			reasoning: 'low',
+			retiredFrom: 'gemini-3.6-flash',
+		});
+		expect(normalizeModelSelection('antigravity', 'gemini-4-hydrogen')).toEqual({
+			model: 'gemini-4-hydrogen',
 		});
 		expect(normalizeModelSelection('codex', 'gpt-5.4')).toEqual({
 			model: 'gpt-5.5',
@@ -261,9 +282,8 @@ describe('capabilityFor', () => {
 		expect(capabilityFor('claude', 'sonnet')?.defaultReasoning).toBe('high');
 		expect(capabilityFor('codex', 'gpt-6-astra')?.defaultReasoning).toBe('low');
 		expect(capabilityFor('codex', 'gpt-5.6-terra')?.defaultReasoning).toBe('medium');
-		expect(capabilityFor('antigravity', 'gemini-3.8-flash')?.defaultReasoning).toBe('medium');
-		expect(capabilityFor('antigravity', 'gemini-3.7-flash')?.defaultReasoning).toBe('medium');
-		expect(capabilityFor('antigravity', 'gemini-3.6-flash')?.defaultReasoning).toBe('medium');
+		expect(capabilityFor('antigravity', 'gemini-4-hydrogen')?.defaultReasoning).toBe('medium');
+		expect(capabilityFor('antigravity', 'gemini-helium')?.defaultReasoning).toBe('medium');
 	});
 });
 
@@ -275,16 +295,56 @@ describe('DEFAULT_MODEL_PER_CLI', () => {
 			expect(capabilityFor(cli as keyof typeof DEFAULT_MODEL_PER_CLI, model)).toBeDefined();
 		}
 	});
+
+	it('defaults antigravity to Gemini 4 Hydrogen (issue #1486)', () => {
+		expect(DEFAULT_MODEL_PER_CLI.antigravity).toBe('gemini-4-hydrogen');
+	});
 });
 
 describe('RETIRED_ANTIGRAVITY_MODELS', () => {
-	it('covers Gemini 3.5 Flash, which agy 1.1.28 withdrew', () => {
-		expect(RETIRED_ANTIGRAVITY_MODELS.map((m) => m.id)).toContain('gemini-3.5-flash');
+	/** Every model agy has withdrawn: 3.5 Flash by 1.1.28, the rest by 1.6.1. */
+	const WITHDRAWN = [
+		'gemini-3.5-flash',
+		'gemini-3.8-flash',
+		'gemini-3.7-flash',
+		'gemini-3.6-flash',
+		'gemini-3.1-pro',
+		'claude-sonnet-4.6',
+		'claude-opus-4.6',
+		'gpt-oss-120b',
+	];
+
+	/** Every stored form of a retired model: its id, its slugs, and the display strings naming it. */
+	const retiredValues = (retired: (typeof RETIRED_ANTIGRAVITY_MODELS)[number]): string[] => [
+		retired.id,
+		...(retired.fixedVariant ? [retired.fixedVariant] : []),
+		...Object.values(retired.variantByReasoning ?? {}),
+		...Object.entries(LEGACY_ANTIGRAVITY_DISPLAY_STRINGS)
+			.filter(([, legacy]) => legacy.model === retired.id)
+			.map(([display]) => display),
+	];
+
+	it('covers every model agy has withdrawn (issues #892, #1486)', () => {
+		expect(RETIRED_ANTIGRAVITY_MODELS.map((m) => m.id).sort()).toEqual([...WITHDRAWN].sort());
 		// Retired means gone from every list SWARM can select or launch from.
-		expect(ANTIGRAVITY_MODELS).not.toContain('gemini-3.5-flash');
-		expect(capabilityFor('antigravity', 'gemini-3.5-flash')).toBeUndefined();
-		for (const slug of ANTIGRAVITY_MODEL_SLUGS) {
-			expect(slug).not.toMatch(/^gemini-3\.5-flash/);
+		for (const retired of RETIRED_ANTIGRAVITY_MODELS) {
+			expect(ANTIGRAVITY_MODELS).not.toContain(retired.id);
+			expect(capabilityFor('antigravity', retired.id)).toBeUndefined();
+			for (const slug of [
+				...(retired.fixedVariant ? [retired.fixedVariant] : []),
+				...Object.values(retired.variantByReasoning ?? {}),
+			]) {
+				expect(ANTIGRAVITY_MODEL_SLUGS).not.toContain(slug);
+			}
+		}
+	});
+
+	it('resolves every retirement to a live model in one step', () => {
+		// A `replacedBy` naming another retired model would be a dead hop: the
+		// migration is single-step, so it would launch a withdrawn id.
+		for (const retired of RETIRED_ANTIGRAVITY_MODELS) {
+			expect(capabilityFor('antigravity', retired.replacedBy), retired.id).toBeDefined();
+			expect(migrateRetiredAntigravityModel(retired.replacedBy), retired.id).toBeNull();
 		}
 	});
 
@@ -296,59 +356,79 @@ describe('RETIRED_ANTIGRAVITY_MODELS', () => {
 			const replacement = capabilityFor('antigravity', retired.replacedBy);
 			expect(replacement).toBeDefined();
 			for (const level of Object.keys(retired.variantByReasoning ?? {})) {
-				expect(replacement?.reasoningChoices).toContain(level);
+				expect(replacement?.reasoningChoices, `${retired.id} → ${level}`).toContain(level);
 			}
 		}
 	});
 
+	it('ends every legacy display string on a live model', () => {
+		for (const display of Object.keys(LEGACY_ANTIGRAVITY_DISPLAY_STRINGS)) {
+			const split = splitAntigravityModel(display);
+			expect(capabilityFor('antigravity', split?.model ?? ''), display).toBeDefined();
+		}
+	});
+
 	it('migrates the retired id, its slugs, and its legacy display strings alike', () => {
-		expect(migrateRetiredAntigravityModel('gemini-3.5-flash')).toEqual({
-			model: 'gemini-3.6-flash',
-			retiredFrom: 'gemini-3.5-flash',
+		expect(migrateRetiredAntigravityModel('gemini-3.6-flash')).toEqual({
+			model: 'gemini-4-hydrogen',
+			retiredFrom: 'gemini-3.6-flash',
 		});
-		expect(splitAntigravityModel('gemini-3.5-flash-low')).toEqual({
-			model: 'gemini-3.6-flash',
+		expect(splitAntigravityModel('gemini-3.8-flash-low')).toEqual({
+			model: 'gemini-4-hydrogen',
 			reasoning: 'low',
-			retiredFrom: 'gemini-3.5-flash',
+			retiredFrom: 'gemini-3.8-flash',
 		});
+		expect(splitAntigravityModel('claude-opus-4-6-thinking')).toEqual({
+			model: 'gemini-4-hydrogen',
+			retiredFrom: 'claude-opus-4.6',
+		});
+		// 3.5 Flash used to hop onto 3.6 Flash, itself now retired: the warning still
+		// names the model the config stored, not the intermediate.
 		expect(splitAntigravityModel('Gemini 3.5 Flash (High)')).toEqual({
-			model: 'gemini-3.6-flash',
+			model: 'gemini-4-hydrogen',
 			reasoning: 'high',
 			retiredFrom: 'gemini-3.5-flash',
 		});
-		expect(migrateRetiredAntigravityModel('gemini-3.6-flash')).toBeNull();
+		expect(splitAntigravityModel('Claude Sonnet 4.6 (Thinking)')).toEqual({
+			model: 'gemini-4-hydrogen',
+			retiredFrom: 'claude-sonnet-4.6',
+		});
+		expect(migrateRetiredAntigravityModel('gemini-4-hydrogen')).toBeNull();
+		expect(migrateRetiredAntigravityModel('gemini-helium')).toBeNull();
 	});
 
 	it('launches the replacement for every retired value, and reports the substitution', () => {
-		const retiredValues = [
-			'gemini-3.5-flash',
-			'gemini-3.5-flash-low',
-			'gemini-3.5-flash-medium',
-			'gemini-3.5-flash-high',
-			'Gemini 3.5 Flash (Low)',
-			'Gemini 3.5 Flash (Medium)',
-			'Gemini 3.5 Flash (High)',
-		];
-		for (const value of retiredValues) {
-			const launch = resolveModelLaunch('antigravity', value, undefined);
-			// Nothing SWARM dispatches may emit a withdrawn slug on `--model`.
-			expect(launch.model).not.toMatch(/^gemini-3\.5-flash/);
-			expect(ANTIGRAVITY_MODEL_SLUGS).toContain(launch.model);
-			expect(launch.retiredModel).toBe('gemini-3.5-flash');
+		for (const retired of RETIRED_ANTIGRAVITY_MODELS) {
+			for (const value of retiredValues(retired)) {
+				const launch = resolveModelLaunch('antigravity', value, undefined);
+				// Nothing SWARM dispatches may emit a withdrawn slug on `--model`.
+				expect(ANTIGRAVITY_MODEL_SLUGS, value).toContain(launch.model);
+				expect(launch.model, value).toMatch(/^gemini-4-hydrogen-/);
+				expect(launch.retiredModel, value).toBe(retired.id);
+			}
 		}
 		// The stored reasoning level survives the hop rather than resetting to the
 		// replacement's default.
 		expect(resolveModelLaunch('antigravity', 'gemini-3.5-flash-low', undefined).model).toBe(
-			'gemini-3.6-flash-low',
+			'gemini-4-hydrogen-low',
 		);
-		expect(resolveModelLaunch('antigravity', 'gemini-3.5-flash', 'high').model).toBe(
-			'gemini-3.6-flash-high',
+		expect(resolveModelLaunch('antigravity', 'gemini-3.6-flash', 'high').model).toBe(
+			'gemini-4-hydrogen-high',
 		);
+		expect(resolveModelLaunch('antigravity', 'gemini-3.1-pro-low', undefined).model).toBe(
+			'gemini-4-hydrogen-low',
+		);
+		// A retired fixed-variant model carried no level, so it lands on the default.
+		for (const fixed of ['claude-sonnet-4.6', 'claude-opus-4.6', 'gpt-oss-120b']) {
+			expect(resolveModelLaunch('antigravity', fixed, undefined).model, fixed).toBe(
+				'gemini-4-hydrogen-medium',
+			);
+		}
 	});
 
 	it('reports no substitution for a live selection', () => {
 		expect(
-			resolveModelLaunch('antigravity', 'gemini-3.8-flash', 'high').retiredModel,
+			resolveModelLaunch('antigravity', 'gemini-helium', 'xhigh').retiredModel,
 		).toBeUndefined();
 		expect(resolveModelLaunch('claude', 'sonnet', 'high').retiredModel).toBeUndefined();
 	});
