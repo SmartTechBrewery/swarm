@@ -4,6 +4,7 @@ import type { ProposedScope } from '@/pipeline/planning.js';
 import {
 	abandonedReviewDiagnosis,
 	diagnoseFailure,
+	FailureDiagnosisSchema,
 	IMPLEMENTATION_NOTHING_TO_DELIVER,
 	isImplementationNothingToDeliverFailure,
 	isMergeVerificationRefusal,
@@ -272,6 +273,19 @@ describe('operator hand-off diagnoses (issue #1462)', () => {
 		expect(diagnosis.message).toContain('Check Verify');
 		expect(diagnosis.message).toContain('#10, #11');
 		expect(diagnosis.recovery).toContain('Fix or de-flake the check on the base branch');
+		expect(diagnosis).not.toHaveProperty('episodeId');
+	});
+
+	it('names the episode the shared check failure report belongs to (issue #1493)', () => {
+		const diagnosis = operatorHandoffDiagnosis({
+			kind: 'shared-check-failure',
+			check: 'Verify',
+			prNumbers: ['10', '11'],
+			episodeId: 'episode-1',
+		});
+
+		expect(diagnosis.episodeId).toBe('episode-1');
+		expect(FailureDiagnosisSchema.parse(diagnosis).episodeId).toBe('episode-1');
 	});
 
 	it('marks only the three hand-off kinds as hand-offs', () => {

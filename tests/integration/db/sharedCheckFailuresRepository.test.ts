@@ -9,13 +9,16 @@ import {
 	isSharedCheckRepairTask,
 	listEpisodeAffectedHeads,
 	listRecentCheckFailureObservations,
+	listSharedCheckReportEpisodeIds,
 	listStandingEpisodesForRepository,
 	openEpisode,
+	readEpisodeRepairs,
 	recordCheckFailureObservations,
 	recordEpisodeRepair,
 	resolveEpisode,
 	stampEpisodeBaseHead,
 } from '../../../src/db/repositories/sharedCheckFailuresRepository.js';
+import { runs } from '../../../src/db/schema/runs.js';
 import {
 	sharedCheckFailureEpisodes,
 	sharedCheckFailureObservations,
@@ -209,5 +212,79 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		expect(
 			await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', new Date(Date.now() + HOUR)),
 		).toBe(false);
+	});
+
+	// issue #1493 — what the dashboard reads the repair through: the report run's
+	// episode out of its diagnosis JSON, and the repair task's runs in the episode's
+	// own repository, newest first.
+	it("reads a report run's episode and that episode's repair with its task's runs", async () => {
+		const { episode } = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo());
+		const insertRun = async (values: Partial<typeof runs.$inferInsert>) => {
+			const [row] = await getDb()
+				.insert(runs)
+				.values({ projectId: PROJECT_ID, repository: REPO, phase: 'implementation', ...values })
+				.returning({ id: runs.id });
+			return row.id;
+		};
+		const diagnosis = { title: 't', message: 'm', recovery: 'r' };
+		const report = await insertRun({
+			taskId: '10-ci',
+			phase: 'respond-to-ci',
+			status: 'failed',
+			failureDiagnosis: { ...diagnosis, kind: 'shared-check-failure', episodeId: episode.id },
+		});
+		const legacyReport = await insertRun({
+			taskId: '11-ci',
+			phase: 'respond-to-ci',
+			status: 'failed',
+			failureDiagnosis: { ...diagnosis, kind: 'shared-check-failure' },
+		});
+		const otherFailure = await insertRun({
+			taskId: '12',
+			status: 'failed',
+			failureDiagnosis: { ...diagnosis, kind: 'user-terminated' },
+		});
+
+		expect(await listSharedCheckReportEpisodeIds([report, legacyReport, otherFailure])).toEqual(
+			new Map([[report, episode.id]]),
+		);
+		expect(await readEpisodeRepairs([episode.id])).toEqual(
+			new Map([[episode.id, { repairWorkItemId: null, repairTaskId: null, runs: [] }]]),
+		);
+
+		await recordEpisodeRepair(episode.id, { workItemId: 'card-1', taskId: '900' });
+		await insertRun({
+			taskId: '900',
+			startedAt: new Date(Date.now() - 2 * HOUR),
+			workItemUrl: 'https://example.test/issues/900',
+			producedPrUrl: 'https://example.test/pull/901',
+		});
+		await insertRun({
+			taskId: '900',
+			phase: 'review',
+			startedAt: new Date(Date.now() - HOUR),
+			reviewMergeOutcome: 'merged',
+		});
+		await insertRun({ taskId: '900', repository: 'other/repo' });
+
+		const repair = (await readEpisodeRepairs([episode.id, 'missing'])).get(episode.id);
+		expect(repair).toEqual({
+			repairWorkItemId: 'card-1',
+			repairTaskId: '900',
+			runs: [
+				{
+					phase: 'review',
+					workItemUrl: null,
+					producedPrUrl: null,
+					reviewMergeOutcome: 'merged',
+				},
+				{
+					phase: 'implementation',
+					workItemUrl: 'https://example.test/issues/900',
+					producedPrUrl: 'https://example.test/pull/901',
+					reviewMergeOutcome: null,
+				},
+			],
+		});
 	});
 });

@@ -229,11 +229,13 @@ describe('noteAdjudicatedCheckFailures', () => {
 			prNumber: string;
 			error: string;
 			jobPayload: unknown;
-			failureDiagnosis: { kind: string; message: string };
+			failureDiagnosis: { kind: string; message: string; episodeId?: string };
 		};
 		expect(run).toMatchObject({ taskId: '10-ci', phase: 'respond-to-ci', prNumber: '10' });
 		expect(run.jobPayload).toEqual({ type: 'scm' });
 		expect(run.failureDiagnosis.kind).toBe('shared-check-failure');
+		// The link the dashboard reads the episode's repair through (issue #1493).
+		expect(run.failureDiagnosis.episodeId).toBe(EPISODE.id);
 		expect(run.failureDiagnosis.message).toContain('#10, #11');
 		expect(run.error).toContain('check Verify fails on 2 approved pull requests');
 		expect(run.error).toContain('#10 (h10), #11 (h11)');

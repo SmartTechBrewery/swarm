@@ -35,6 +35,13 @@ export const FailureDiagnosisSchema = z.object({
 	title: z.string(),
 	message: z.string(),
 	recovery: z.string(),
+	/**
+	 * `shared-check-failure` only (issue #1493): the shared-check-failure episode
+	 * the report run belongs to (`shared_check_failure_episodes.id`), so the run
+	 * detail and the WIP panel can show that episode's base-branch repair. Absent on
+	 * every other kind and on a report written before the field existed.
+	 */
+	episodeId: z.string().optional(),
 });
 
 export type FailureDiagnosis = z.infer<typeof FailureDiagnosisSchema>;
@@ -255,6 +262,8 @@ export type OperatorHandoffDiagnosisInput =
 			check: string;
 			/** Every affected pull request, the one the run is anchored on included. */
 			prNumbers: string[];
+			/** The episode the report belongs to (issue #1493). */
+			episodeId?: string;
 	  };
 
 /**
@@ -274,12 +283,15 @@ export function operatorHandoffDiagnosis(input: OperatorHandoffDiagnosisInput): 
 	}
 	if (input.kind === 'shared-check-failure') {
 		const prs = input.prNumbers.map((pr) => `#${pr}`).join(', ');
-		return diagnosis(
-			input.kind,
-			'One check is failing on several pull requests',
-			`Check ${input.check} fails on several approved pull requests at once (${prs}), and SWARM's CI agent judged it unrelated to each of them. SWARM reported it once here and stopped re-running it and notifying on each pull request.`,
-			"Fix or de-flake the check on the base branch, or re-run a pull request's checks by hand — SWARM merges an approved head once its checks pass.",
-		);
+		return {
+			...diagnosis(
+				input.kind,
+				'One check is failing on several pull requests',
+				`Check ${input.check} fails on several approved pull requests at once (${prs}), and SWARM's CI agent judged it unrelated to each of them. SWARM reported it once here and stopped re-running it and notifying on each pull request.`,
+				"Fix or de-flake the check on the base branch, or re-run a pull request's checks by hand — SWARM merges an approved head once its checks pass.",
+			),
+			...(input.episodeId ? { episodeId: input.episodeId } : {}),
+		};
 	}
 	return diagnosis(
 		input.kind,

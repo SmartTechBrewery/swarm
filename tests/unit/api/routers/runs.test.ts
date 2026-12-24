@@ -60,6 +60,13 @@ vi.mock('@/db/repositories/stalledDismissalsRepository.js', () => ({
 	recordStalledDismissal: vi.fn(),
 }));
 
+// The shared-check-failure episode reads `getById` and `wip` resolve a report's
+// base-branch repair from (issue #1493).
+vi.mock('@/db/repositories/sharedCheckFailuresRepository.js', () => ({
+	listSharedCheckReportEpisodeIds: vi.fn(),
+	readEpisodeRepairs: vi.fn(),
+}));
+
 // The `wip_slots` read `wip` and the Queue's `wip-limit` rows fold in (issue #1192).
 vi.mock('@/db/repositories/wipSlotsRepository.js', () => ({
 	listWipSlots: vi.fn(),
@@ -263,6 +270,10 @@ import {
 	recordRunCleanupBlocked,
 	type TaskActivityRow,
 } from '@/db/repositories/runsRepository.js';
+import {
+	listSharedCheckReportEpisodeIds,
+	readEpisodeRepairs,
+} from '@/db/repositories/sharedCheckFailuresRepository.js';
 import {
 	listStalledDismissals,
 	recordStalledDismissal,
@@ -537,6 +548,10 @@ describe('runsRouter', () => {
 		vi.mocked(listActiveDispatchTaskRefs).mockResolvedValue([]);
 		vi.mocked(listWipSlots).mockReset();
 		vi.mocked(listWipSlots).mockResolvedValue([]);
+		vi.mocked(listSharedCheckReportEpisodeIds).mockReset();
+		vi.mocked(listSharedCheckReportEpisodeIds).mockResolvedValue(new Map());
+		vi.mocked(readEpisodeRepairs).mockReset();
+		vi.mocked(readEpisodeRepairs).mockResolvedValue(new Map());
 		vi.mocked(listResolveProblemAttemptsForHolders).mockReset();
 		vi.mocked(listResolveProblemAttemptsForHolders).mockResolvedValue([]);
 		vi.mocked(listActiveDispatchesByDedupKeys).mockReset();
@@ -1384,6 +1399,78 @@ describe('runsRouter', () => {
 			});
 		});
 
+		// Issue #1493: a holder whose latest run is a shared check failure's report
+		// carries that episode's base-branch repair.
+		it('folds the shared check repair onto a holder waiting on the report', async () => {
+			vi.mocked(listWipSlots).mockResolvedValue([slotRow({ prNumber: '10' })]);
+			vi.mocked(listTaskActivitySince).mockResolvedValue([
+				{
+					projectId: 'p1',
+					repository: 'acme/widgets',
+					taskId: '10-ci',
+					runId: 'run-report',
+					phase: 'respond-to-ci',
+					status: 'failed',
+					prNumber: '10',
+					prTitle: null,
+					workItemId: null,
+					workItemTitle: null,
+					workItemUrl: null,
+					producedPrUrl: null,
+					reviewVerdict: null,
+					reviewAutomationOutcome: null,
+					reviewMergeOutcome: null,
+					failureDiagnosisKind: 'shared-check-failure',
+					lastActivityAt: new Date(OPENED_AT.getTime() + 60_000),
+					liveRunCount: 0,
+					mergedRunCount: 0,
+				},
+			]);
+			vi.mocked(listSharedCheckReportEpisodeIds).mockResolvedValue(
+				new Map([['run-report', 'episode-1']]),
+			);
+			vi.mocked(readEpisodeRepairs).mockResolvedValue(
+				new Map([
+					[
+						'episode-1',
+						{
+							repairWorkItemId: 'card-1',
+							repairTaskId: '1500',
+							runs: [
+								{
+									phase: 'review',
+									workItemUrl: null,
+									producedPrUrl: null,
+									reviewMergeOutcome: 'merged',
+								},
+							],
+						},
+					],
+				]),
+			);
+
+			const [entry] = await caller.wip({});
+
+			expect(listSharedCheckReportEpisodeIds).toHaveBeenCalledWith(['run-report']);
+			expect(readEpisodeRepairs).toHaveBeenCalledWith(['episode-1']);
+			expect(entry?.tickets[0]).toMatchObject({
+				state: 'waiting-on-operator',
+				operatorReason: 'failed',
+				latestRunId: 'run-report',
+				sharedCheckRepair: { state: 'merged' },
+			});
+		});
+
+		it('lists holders without the repair, rather than failing, when its read fails', async () => {
+			vi.mocked(listWipSlots).mockResolvedValue([slotRow()]);
+			vi.mocked(listSharedCheckReportEpisodeIds).mockRejectedValue(new Error('db down'));
+
+			const [entry] = await caller.wip({});
+
+			expect(entry?.tickets[0]?.state).toBe('waiting-on-operator');
+			expect(entry?.tickets[0]?.sharedCheckRepair).toBeUndefined();
+		});
+
 		it('links a holder’s pull request through its project’s own provider', async () => {
 			vi.mocked(listAllProjectRecordsFromDb).mockResolvedValue([
 				createMockProjectRecord({ id: 'p1' }),
@@ -2048,9 +2135,82 @@ describe('runsRouter', () => {
 				reviewCapStop: null,
 				resolveProblemAttempts: [],
 				resolveProblemTicket: null,
+				sharedCheckRepair: null,
 			});
 			expect(result.nextRetryAt).toEqual(nextRetryAt);
 			expect(getRunByIdFromDb).toHaveBeenCalledWith('run-1');
+			expect(readEpisodeRepairs).not.toHaveBeenCalled();
+		});
+
+		describe('shared check failure repair (issue #1493)', () => {
+			const REPORT_DIAGNOSIS = {
+				kind: 'shared-check-failure' as const,
+				title: 'One check is failing on several pull requests',
+				message: 'Check Verify fails on several approved pull requests at once (#10, #11).',
+				recovery: 'Fix or de-flake the check on the base branch.',
+			};
+
+			it("reads the report's episode repair from the episode row", async () => {
+				vi.mocked(getRunByIdFromDb).mockResolvedValue(
+					makeRun({
+						status: 'failed',
+						failureDiagnosis: { ...REPORT_DIAGNOSIS, episodeId: 'episode-1' },
+					}),
+				);
+				vi.mocked(readEpisodeRepairs).mockResolvedValue(
+					new Map([
+						[
+							'episode-1',
+							{
+								repairWorkItemId: 'card-1',
+								repairTaskId: '1500',
+								runs: [
+									{
+										phase: 'implementation',
+										workItemUrl: 'https://github.com/acme/widgets/issues/1500',
+										producedPrUrl: 'https://github.com/acme/widgets/pull/1501',
+										reviewMergeOutcome: null,
+									},
+								],
+							},
+						],
+					]),
+				);
+
+				const result = await caller.getById({ id: 'run-1' });
+
+				expect(readEpisodeRepairs).toHaveBeenCalledWith(['episode-1']);
+				expect(result.sharedCheckRepair).toEqual({
+					state: 'in-progress',
+					workItemUrl: 'https://github.com/acme/widgets/issues/1500',
+					prUrl: 'https://github.com/acme/widgets/pull/1501',
+				});
+			});
+
+			it('reads nothing for a report written before it named its episode', async () => {
+				vi.mocked(getRunByIdFromDb).mockResolvedValue(
+					makeRun({ status: 'failed', failureDiagnosis: REPORT_DIAGNOSIS }),
+				);
+
+				const result = await caller.getById({ id: 'run-1' });
+
+				expect(result.sharedCheckRepair).toBeNull();
+				expect(readEpisodeRepairs).not.toHaveBeenCalled();
+			});
+
+			it('shows the report without the repair, rather than failing, when the read fails', async () => {
+				vi.mocked(getRunByIdFromDb).mockResolvedValue(
+					makeRun({
+						status: 'failed',
+						failureDiagnosis: { ...REPORT_DIAGNOSIS, episodeId: 'episode-1' },
+					}),
+				);
+				vi.mocked(readEpisodeRepairs).mockRejectedValue(new Error('db down'));
+
+				const result = await caller.getById({ id: 'run-1' });
+
+				expect(result.sharedCheckRepair).toBeNull();
+			});
 		});
 
 		it("lists the run's Resolve problem attempts (issue #1395)", async () => {
@@ -2643,6 +2803,7 @@ describe('runsRouter', () => {
 					reviewCapStop: null,
 					resolveProblemAttempts: [],
 					resolveProblemTicket: null,
+					sharedCheckRepair: null,
 				});
 			});
 		});
@@ -6515,6 +6676,7 @@ describe('runsRouter', () => {
 					reviewCapStop: null,
 					resolveProblemAttempts: [],
 					resolveProblemTicket: null,
+					sharedCheckRepair: null,
 				});
 			});
 		});

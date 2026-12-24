@@ -129,6 +129,57 @@ describe('WipUsageSection', () => {
 		expect(within(second).queryByText(/waiting$/)).toBeNull();
 	});
 
+	// Issue #1493: a holder waiting on a shared check failure's report says the
+	// episode's base-branch repair is under way, and links it.
+	it("shows the shared check repair beside a waiting holder's reason, with its links", () => {
+		renderSection(
+			<WipUsageSection
+				entries={[
+					makeEntry({
+						tickets: [
+							makeTicket({
+								state: 'waiting-on-operator',
+								operatorReason: 'failed',
+								sharedCheckRepair: {
+									state: 'in-progress',
+									workItemUrl: 'https://github.com/acme/widgets/issues/1500',
+									prUrl: 'https://github.com/acme/widgets/pull/1501',
+								},
+							}),
+						],
+					}),
+				]}
+			/>,
+		);
+
+		const repair = screen.getByTestId('shared-check-repair');
+		expect(within(repair).getByText('Repair in progress')).toBeDefined();
+		expect(
+			within(repair)
+				.getByRole('link', { name: /repair card/i })
+				.getAttribute('href'),
+		).toBe('https://github.com/acme/widgets/issues/1500');
+		expect(
+			within(repair)
+				.getByRole('link', { name: /repair pull request/i })
+				.getAttribute('href'),
+		).toBe('https://github.com/acme/widgets/pull/1501');
+	});
+
+	it('shows no repair line for a holder without one', () => {
+		renderSection(
+			<WipUsageSection
+				entries={[
+					makeEntry({
+						tickets: [makeTicket({ state: 'waiting-on-operator', operatorReason: 'failed' })],
+					}),
+				]}
+			/>,
+		);
+
+		expect(screen.queryByTestId('shared-check-repair')).toBeNull();
+	});
+
 	it("shows a holder waiting on the operator with a 'waiting on you' badge and its reason", () => {
 		renderSection(
 			<WipUsageSection

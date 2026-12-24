@@ -1291,6 +1291,24 @@ Out of scope here: attempt bounds and a failed repair (phase 3). The card is
 created unassigned, so under `pipeline.requireAssignee` its Implementation is
 skipped until someone assigns it.
 
+**The dashboard reads the repair back from SWARM's own records (issue #1493, shared
+failure repair 6/6).** The report run's diagnosis names its episode:
+`operatorHandoffDiagnosis` puts the optional `episodeId` on the
+`shared-check-failure` variant (`FailureDiagnosisSchema.episodeId`, absent on every
+other kind and on older reports — no migration, it rides the `failure_diagnosis`
+jsonb). `readEpisodeRepairs` (`sharedCheckFailuresRepository`) returns each
+episode's `repair_work_item_id`/`repair_task_id` with the runs of that task in the
+episode's project and repository, newest first, and the pure `sharedCheckRepairOf`
+(`src/dispatch/shared-check-repair-state.ts`) derives `SharedCheckRepair` —
+`none` (no card recorded: not warranted, or the filing failed after the claim),
+`merged` (a Review run of the task recorded merge automation's `merged`, the same
+fact `countMergedPullRequestsByRepository` counts), else `in-progress` — with the
+newest `work_item_url` and `produced_pr_url` as links. `runs.getById` returns it as
+`sharedCheckRepair` for a report that names an episode, and `runs.wip` folds it onto
+a `waiting-on-operator` holder whose `latestRunId` is such a report
+(`listSharedCheckReportEpisodeIds`, then one `readEpisodeRepairs` for the panel);
+both are best-effort and never read the board. `exhausted` waits for phase 3.
+
 **A provider that cannot update a branch has a SWARM worker do it (issue #1117,
 merge queue 3/3).** Bitbucket Cloud, gitlab.com and Azure DevOps Services answer
 `updatePullRequestBranch` with a declared `unsupported`, and the merge dispatch

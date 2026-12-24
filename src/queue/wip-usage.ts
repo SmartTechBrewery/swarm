@@ -101,6 +101,7 @@ import {
 	resolveProblemDedupKey,
 	resolveProblemTicketDedupKey,
 } from '../dispatch/resolve-problem-keys.js';
+import { SharedCheckRepairSchema } from '../dispatch/shared-check-repair-state.js';
 import type { FailureDiagnosisKind } from '../worker/failure-diagnosis.js';
 
 /** What one slot holder is doing, as the operator needs to read it. */
@@ -199,6 +200,12 @@ export const WipTicketSchema = z.object({
 	 * one exists (issue #1428). Folded on by {@link foldResolveProblemAttempts}.
 	 */
 	resolveProblem: WipResolveProblemSchema.optional(),
+	/**
+	 * `waiting-on-operator` only, when the latest run is a shared check failure's
+	 * report: that episode's base-branch repair (issue #1493). Folded on by the API
+	 * layer (`runs.wip`) from the episode row, never by this read model.
+	 */
+	sharedCheckRepair: SharedCheckRepairSchema.optional(),
 });
 export type WipTicket = z.infer<typeof WipTicketSchema>;
 

@@ -19,11 +19,17 @@
  * ({@link recordEpisodeRepair}), and the two reads that key on that task: the WIP
  * exemption ({@link isSharedCheckRepairTask}) and the standing repairs a repair
  * pull request must not be absorbed into ({@link findStandingEpisodeRepairTasks}).
+ *
+ * The dashboard's view of that repair (issue #1493) reads it back: the episode a
+ * report run belongs to ({@link listSharedCheckReportEpisodeIds}) and each
+ * episode's recorded repair with its task's runs ({@link readEpisodeRepairs}).
  */
 
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
+import type { SharedCheckRepairRecord } from '../../dispatch/shared-check-repair-state.js';
 import { getDb } from '../client.js';
+import { runs } from '../schema/runs.js';
 import {
 	sharedCheckFailureEpisodes,
 	sharedCheckFailureObservations,
@@ -423,5 +429,100 @@ export async function findStandingEpisodeRepairTasks(
 		);
 	return rows.flatMap(({ checkName, repairTaskId }) =>
 		repairTaskId ? [{ checkName, repairTaskId }] : [],
+	);
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The episode each of `runIds` reports, for the runs that are a shared check
+ * failure's report and name one (issue #1493) — keyed by run id. A report written
+ * before the diagnosis carried `episodeId` is absent.
+ */
+export async function listSharedCheckReportEpisodeIds(
+	runIds: readonly string[],
+): Promise<Map<string, string>> {
+	if (runIds.length === 0) return new Map();
+	const rows = await getDb()
+		.select({
+			runId: runs.id,
+			episodeId: sql<string | null>`${runs.failureDiagnosis}->>'episodeId'`,
+		})
+		.from(runs)
+		.where(
+			and(
+				inArray(runs.id, [...runIds]),
+				sql`${runs.failureDiagnosis}->>'kind' = 'shared-check-failure'`,
+			),
+		);
+	return new Map(
+		rows.flatMap(({ runId, episodeId }) => (episodeId ? [[runId, episodeId] as const] : [])),
+	);
+}
+
+/**
+ * Each of `episodeIds`' recorded repair (issue #1489) with the runs of its repair
+ * task in the episode's own project and repository, newest first — what the
+ * dashboard's repair state is derived from (issue #1493,
+ * `sharedCheckRepairOf`). Two reads however many episodes; an unknown episode is
+ * absent.
+ */
+export async function readEpisodeRepairs(
+	episodeIds: readonly string[],
+): Promise<Map<string, SharedCheckRepairRecord>> {
+	// The ids come out of a run's diagnosis JSON; one that is not a UUID names no
+	// episode, and would otherwise fail the whole read on the `uuid` column.
+	const ids = episodeIds.filter((id) => UUID_PATTERN.test(id));
+	if (ids.length === 0) return new Map();
+	const episodes = await getDb()
+		.select({
+			id: sharedCheckFailureEpisodes.id,
+			projectId: sharedCheckFailureEpisodes.projectId,
+			repository: sharedCheckFailureEpisodes.repository,
+			repairWorkItemId: sharedCheckFailureEpisodes.repairWorkItemId,
+			repairTaskId: sharedCheckFailureEpisodes.repairTaskId,
+		})
+		.from(sharedCheckFailureEpisodes)
+		.where(inArray(sharedCheckFailureEpisodes.id, ids));
+	const taskIds = [
+		...new Set(episodes.flatMap(({ repairTaskId }) => (repairTaskId ? [repairTaskId] : []))),
+	];
+	const taskRuns =
+		taskIds.length === 0
+			? []
+			: await getDb()
+					.select({
+						projectId: runs.projectId,
+						repository: runs.repository,
+						taskId: runs.taskId,
+						phase: runs.phase,
+						workItemUrl: runs.workItemUrl,
+						producedPrUrl: runs.producedPrUrl,
+						reviewMergeOutcome: runs.reviewMergeOutcome,
+					})
+					.from(runs)
+					.where(
+						and(
+							inArray(runs.projectId, [...new Set(episodes.map(({ projectId }) => projectId))]),
+							inArray(runs.taskId, taskIds),
+						),
+					)
+					.orderBy(desc(runs.startedAt));
+	return new Map(
+		episodes.map((episode) => [
+			episode.id,
+			{
+				repairWorkItemId: episode.repairWorkItemId,
+				repairTaskId: episode.repairTaskId,
+				runs: taskRuns.flatMap(({ projectId, repository, taskId, ...run }) =>
+					episode.repairTaskId &&
+					projectId === episode.projectId &&
+					repository === episode.repository &&
+					taskId === episode.repairTaskId
+						? [run]
+						: [],
+				),
+			},
+		]),
 	);
 }
