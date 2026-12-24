@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { index, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { index, integer, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects.js';
 
 /**
@@ -72,6 +72,15 @@ export const sharedCheckFailureObservations = pgTable(
  * Implementation runs as, so the consumer can exempt that task from the WIP limit
  * and the approved-head policy can keep the repair's own pull request out of the
  * episode it repairs.
+ *
+ * The five `rerun_*` / `last_rerun_*` columns are the spaced re-runs (issue
+ * #1491): while the base has not moved, SWARM re-runs the failing check on one
+ * representative affected head about 1 h, 3 h and 6 h after the episode opened.
+ * `rerun_count` is the attempts claimed — the claim is a conditional update on it;
+ * `last_rerun_at` when the latest was requested; `rerun_pr_number` /
+ * `rerun_head_sha` the head it was requested on; `last_rerun_result` `null` while
+ * that re-run awaits its verdict, then `passed` or `failed`. A passing re-run
+ * resolves the episode `rerun-passed`.
  */
 export const sharedCheckFailureEpisodes = pgTable(
 	'shared_check_failure_episodes',
@@ -86,7 +95,7 @@ export const sharedCheckFailureEpisodes = pgTable(
 		/** When the once-only report was claimed; `null` until a caller wins it. */
 		reportedAt: timestamp('reported_at'),
 		resolvedAt: timestamp('resolved_at'),
-		/** Why it was resolved — `expired` or `base-advanced`. */
+		/** Why it was resolved — `expired`, `base-advanced` or `rerun-passed`. */
 		resolution: text('resolution'),
 		/** The base branch's head when the episode opened; `null` until a read stamps it. */
 		baseHeadSha: text('base_head_sha'),
@@ -96,6 +105,16 @@ export const sharedCheckFailureEpisodes = pgTable(
 		repairWorkItemId: text('repair_work_item_id'),
 		/** The task id the repair card's Implementation runs as, once filed. */
 		repairTaskId: text('repair_task_id'),
+		/** How many spaced re-runs were claimed (issue #1491), at most three. */
+		rerunCount: integer('rerun_count').default(0).notNull(),
+		/** When the latest spaced re-run was requested; `null` before the first. */
+		lastRerunAt: timestamp('last_rerun_at'),
+		/** The head the latest spaced re-run was requested on. */
+		rerunHeadSha: text('rerun_head_sha'),
+		/** The pull request whose head that was. */
+		rerunPrNumber: text('rerun_pr_number'),
+		/** The latest spaced re-run's verdict — `passed` or `failed`; `null` while awaited. */
+		lastRerunResult: text('last_rerun_result'),
 	},
 	(table) => [
 		uniqueIndex('uq_shared_check_failure_episodes_standing')

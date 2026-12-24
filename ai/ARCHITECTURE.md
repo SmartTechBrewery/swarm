@@ -1192,8 +1192,8 @@ base-branch-health sweep hands every pass's base head to
 `resumeSharedCheckFailures` (`src/dispatch/shared-check-failure.ts`), which reads
 the repository's standing episodes (`listStandingEpisodesForRepository`, one
 database read and no provider read when there are none) and, per episode: stamps
-a `null` base head with this one and resumes nothing; does nothing while the base
-head is the stamped one; leaves the episode standing when the base moved on but
+a `null` base head with this one and resumes nothing; while the base head is
+still the stamped one, advances the spaced re-runs below (issue #1491); leaves the episode standing when the base moved on but
 reads red (base-blocked attribution, #873, owns a red base); and otherwise
 resumes the affected heads first and resolves it `base-advanced` through
 `resolveEpisode` (conditional on `resolved_at IS NULL`) only once every head is
@@ -1218,6 +1218,50 @@ already imports this module through the re-run policy. Every episode and every
 head is handled in its own try/catch, and the sweep guards the call as well, so
 the pass and its red-base report never fail on it. Resolving the episode is also
 what lets a new red on that check be judged per head again.
+
+**While the base has not moved, the failing check is re-run on one representative
+head at 1 h, 3 h and 6 h** (issue #1491, shared failure repair 4/6). Without it, a
+time-dependent or environmental failure stayed blocked until the base moved or
+the episode expired after 24 h. `resumeSharedCheckFailures` hands an episode whose
+base head is still the stamped one to `advanceSpacedRerun`, which decides with
+the pure `spacedRerunStep` off five episode columns (migration `0107`):
+`rerun_count` (`int default 0`), `last_rerun_at`, `rerun_pr_number`,
+`rerun_head_sha` and `last_rerun_result` (`passed` / `failed`, `null` while
+awaited). A re-run is **due** when none awaits its verdict and `now - opened_at`
+has reached `SPACED_RERUN_OFFSETS_MS[rerun_count]` (`nextSpacedRerunDue`; at most
+`MAX_SPACED_RERUNS`, 3). The representative head is the newest affected head
+(`listEpisodeAffectedHeads`, latest sighting first) that one `getPullRequest` read
+finds still open on its sighted head and whose approval slot has no
+`operator_notified_at`; none means nothing is claimed this pass. The attempt is
+claimed by a compare-and-swap on `rerun_count` (`claimEpisodeRerun`, conditional
+on the count read, the episode unresolved and no re-run awaiting its verdict),
+then requested through the approved-head policy's own call —
+`SCMProvider.rerunFailedChecks` as the implementer inside
+`runAsPullRequestOperator`. `provider-error` (or a throw) hands the claim back
+(`releaseEpisodeRerun` restores the state it was taken from), so the next pass
+retries. `requested` releases the head's PR+SHA claim, as the policy does after
+its own re-run, so the re-run's green `checks` event is decided and re-arms that
+head's merge (`rearmMergeAutomationForGreenHead`). `nothing-to-rerun`,
+`unsupported` or no operator to re-run as keep the attempt spent, and its verdict
+is read from the head as it stands. A pass at least `RERUN_SETTLE_MS` after the
+request reads the verdict off the re-run head's own checks **by commit**
+(`getAggregateCheckStatus` + `decideAggregateCheckOutcome` under the repository's
+`reviewChecks`, as `probeRedHead` decides a head). It reads by commit rather than
+through the pull request because the green re-arm may already have merged that
+pull request. `defer` or a failed read leaves the verdict for the next pass, and
+an awaited verdict holds the next attempt back. The episode's check among the
+failed checks records `failed` (`recordEpisodeRerunResult`, written once) and the
+episode keeps standing. A *different* failure is not judged here. Otherwise the
+check passed: `resumeAffectedHeads` resumes every affected head exactly as
+`base-advanced` does (same `merge-resume:<episodeId>:<reviewRunId>` key), and only
+once every head is settled is the verdict recorded `passed` and the episode
+resolved `rerun-passed` (`SharedCheckFailureResolution`). An unsettled head leaves
+the verdict awaited, so the next pass reads it again and retries. The approved-head
+policy needs no change. While the episode stands, the re-run's red `checks` event
+meets the standing episode and answers `shared-failure`, which spends no per-head
+re-run, writes no notice and schedules no re-read, so it neither cancels nor
+misreads SWARM's own re-run. A base that moved on hands the episode to the
+base-advanced path above, and no re-run is requested then.
 
 **The report states what SWARM's CI agent found (issue #1488, shared failure
 repair 1/6).** Respond-to-CI's hand-off (`CiResponseHandoffSchema`,
