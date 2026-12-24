@@ -25,7 +25,11 @@ import {
 	RESPOND_CI_OUTCOME_FILENAME,
 	runRespondToCiPhase,
 } from '@/pipeline/respond-to-ci.js';
-import { CI_DIAGNOSIS_SUMMARY_MAX, CI_FAILURE_CAUSES } from '@/scm/ci-diagnosis.js';
+import {
+	CI_DIAGNOSIS_SUMMARY_MAX,
+	CI_FAILING_TESTS_MAX,
+	CI_FAILURE_CAUSES,
+} from '@/scm/ci-diagnosis.js';
 import {
 	DeliveryDeferredError,
 	DeliveryDivergedError,
@@ -318,6 +322,34 @@ describe('runRespondToCiPhase', () => {
 		expect(result.ciDiagnosis?.summary.startsWith("The base branch's own tests fail.")).toBe(true);
 		// The PR comment still carries the agent's whole explanation.
 		expect(deps.delivery.postComment).toHaveBeenCalledWith(expect.objectContaining({ body }));
+	});
+
+	it('still completes no-fix when the diagnosis is out of bounds (issue #1488)', async () => {
+		const deps = makeDeps();
+		const failingTests = Array.from({ length: 60 }, (_, i) => `tests/unit/t${i}.test.ts`);
+		writeHandoff(
+			deps.path,
+			ciHandoff({
+				outcome: 'no-fix',
+				body: 'The base branch is red.',
+				commitSubject: undefined,
+				verification: [],
+				cause: 'infrastructure',
+				failingTests,
+			}),
+		);
+
+		const result = await runRespondToCiPhase(deps);
+
+		expect(result.outcome).toBe('no-fix');
+		expect(result.ciOutcome).toBe('no-fix');
+		expect(deps.delivery.postComment).toHaveBeenCalledTimes(1);
+		expect(result.ciDiagnosis).toEqual({
+			headSha: deps.headSha,
+			cause: null,
+			summary: 'The base branch is red.',
+			failingTests: failingTests.slice(0, CI_FAILING_TESTS_MAX),
+		});
 	});
 
 	it('continues from a checkpoint on a fresh session, on a different CLI (issue #502)', async () => {
@@ -738,6 +770,7 @@ describe('buildRespondToCiPrompt', () => {
 		expect(prompt).toContain('`failingTests`');
 		for (const cause of CI_FAILURE_CAUSES) expect(prompt).toContain(`\`${cause}\``);
 		expect(prompt).toMatch(/reproduces on the base branch without this pull request/);
+		expect(prompt).toContain(`at most ${CI_FAILING_TESTS_MAX}`);
 	});
 
 	it('carries the GH identity guard so the implementer persona token is not overridden', () => {

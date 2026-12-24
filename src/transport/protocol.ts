@@ -997,9 +997,10 @@ export const TaskExecutionResultSchema = z.object({
 	// `succeeded` — what a Respond-to-CI `no-fix` run found (issue #1488): its
 	// attributed cause, the failing tests and its explanation, keyed on the head. The
 	// control plane records it as `runs.ci_diagnosis`, which a DB-free worker cannot
-	// write. Mirrors `PhaseRunResult.ciDiagnosis`; the worker bounds every field before
-	// sending it. Optional and additive in both directions, so
-	// `TRANSPORT_PROTOCOL_VERSION` is deliberately **not** bumped.
+	// write. Mirrors `PhaseRunResult.ciDiagnosis`; the worker bounds the summary's
+	// length, the number of failing tests and each test name's length before sending
+	// it (`headSha` is the dispatched head, not agent text). Optional and additive in
+	// both directions, so `TRANSPORT_PROTOCOL_VERSION` is deliberately **not** bumped.
 	ciDiagnosis: CiDiagnosisSchema.optional(),
 	// `succeeded` — a Review run's fold-in declaration (issue #953): the split
 	// siblings whose whole scope the reviewer traced through this pull request's

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CI_FAILING_TESTS_MAX } from '@/scm/ci-diagnosis.js';
+import { CI_FAILING_TEST_NAME_MAX, CI_FAILING_TESTS_MAX } from '@/scm/ci-diagnosis.js';
 import {
 	advancedBaseHead,
 	assertCheckoutHoldsHead,
@@ -63,14 +63,31 @@ describe('SCM delivery hand-offs', () => {
 			expect(bare.failingTests).toBeUndefined();
 		});
 
-		it('rejects an unknown cause and more failing tests than the cap', () => {
-			expect(CiResponseHandoffSchema.safeParse({ ...noFix, cause: 'cosmic-rays' }).success).toBe(
-				false,
-			);
-			const tests = Array.from({ length: CI_FAILING_TESTS_MAX + 1 }, (_, i) => `t${i}`);
-			expect(CiResponseHandoffSchema.safeParse({ ...noFix, failingTests: tests }).success).toBe(
-				false,
-			);
+		it('reads an unknown cause as none instead of rejecting the hand-off', () => {
+			for (const cause of ['cosmic-rays', 'base_branch', '', 7, null]) {
+				const parsed = CiResponseHandoffSchema.parse({ ...noFix, cause });
+				expect(parsed.outcome).toBe('no-fix');
+				expect(parsed.cause).toBeUndefined();
+			}
+		});
+
+		it('cuts failing tests to the cap, drops blank names and truncates long ones', () => {
+			const tests = Array.from({ length: CI_FAILING_TESTS_MAX + 10 }, (_, i) => `t${i}`);
+			const capped = CiResponseHandoffSchema.parse({ ...noFix, failingTests: tests });
+			expect(capped.failingTests).toEqual(tests.slice(0, CI_FAILING_TESTS_MAX));
+
+			const long = 'x'.repeat(CI_FAILING_TEST_NAME_MAX + 100);
+			const cleaned = CiResponseHandoffSchema.parse({
+				...noFix,
+				failingTests: ['', '  ', 'a.test.ts', 42, long],
+			});
+			expect(cleaned.failingTests).toHaveLength(2);
+			expect(cleaned.failingTests?.[0]).toBe('a.test.ts');
+			expect(cleaned.failingTests?.[1]).toHaveLength(CI_FAILING_TEST_NAME_MAX);
+
+			expect(
+				CiResponseHandoffSchema.parse({ ...noFix, failingTests: 'a.test.ts' }).failingTests,
+			).toBeUndefined();
 		});
 	});
 

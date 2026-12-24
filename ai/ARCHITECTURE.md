@@ -1224,8 +1224,11 @@ repair 1/6).** Respond-to-CI's hand-off (`CiResponseHandoffSchema`,
 `src/scm/delivery.ts`) gained two optional fields a `no-fix` fills in: `cause`,
 one of `CI_FAILURE_CAUSES` — `pull-request`, `base-branch` (the failure
 reproduces on the base branch without this diff), `environment`, `flaky` — and
-`failingTests` (at most `CI_FAILING_TESTS_MAX`, 50). Both stay optional so an
-older agent's or a resumed run's hand-off still validates. A `no-fix` run returns
+`failingTests`. Both stay optional so an older agent's or a resumed run's
+hand-off still validates, and both are lenient so a malformed diagnosis never
+fails the `no-fix` run it describes: a cause outside the vocabulary reads as
+none (`null`), and `boundFailingTests` drops blank names, truncates each to
+`CI_FAILING_TEST_NAME_MAX` (500) and keeps the first `CI_FAILING_TESTS_MAX` (50). A `no-fix` run returns
 `ciDiagnosis` (`CiDiagnosisSchema`, `src/scm/ci-diagnosis.ts`: the dispatched
 `headSha`, `cause` or `null`, the PR explanation truncated to
 `CI_DIAGNOSIS_SUMMARY_MAX` (4000) and `failingTests` or `[]`) beside `ciOutcome`;
