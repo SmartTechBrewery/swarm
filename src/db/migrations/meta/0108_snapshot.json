@@ -1,5 +1,5 @@
 {
-  "id": "660063f8-9e1a-4d1d-8201-4fdd492ff9cb",
+  "id": "1669aeae-13bb-4f14-b97a-bc84c6844a59",
   "prevId": "2038d3fe-45f6-4ce5-8263-7c25871bd233",
   "version": "7",
   "dialect": "postgresql",
@@ -4569,34 +4569,9 @@
           "primaryKey": false,
           "notNull": false
         },
-        "rerun_count": {
-          "name": "rerun_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "last_rerun_at": {
-          "name": "last_rerun_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rerun_head_sha": {
-          "name": "rerun_head_sha",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rerun_pr_number": {
-          "name": "rerun_pr_number",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_rerun_result": {
-          "name": "last_rerun_result",
-          "type": "text",
+        "failure_signature": {
+          "name": "failure_signature",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

@@ -56,6 +56,15 @@
  *   `MAX_SHARED_CHECK_REPAIR_ATTEMPTS` times and reporting once when they run out —
  *   is `./shared-check-repair-attempts.ts`.
  *
+ * - **A different failure (issue #1492).** An episode records the #1474 failure
+ *   signature it opened on (the check's latest attempt and first failed step, on
+ *   the head whose sighting opened it). A head whose own signature for that check
+ *   names a different concrete failed step ({@link headFailsDifferently}) is not
+ *   absorbed: its check is neither recorded nor answered shared, so the policy
+ *   judges it per head — re-runs, #1474's failure-change re-route to Respond-to-CI
+ *   — the repair's own head included. No signature on either side, or no failed
+ *   step on either side (a lost runner), keeps the absorption unconditional.
+ *
  * - **Base advanced (issue #1471, phase 2).** The base-branch-health sweep
  *   (`./base-branch-health.ts`) hands every pass's base head to
  *   {@link resumeSharedCheckFailures}. Once the base has moved past the head an
@@ -104,11 +113,13 @@ import {
 	recordEpisodeRerunResult,
 	releaseEpisodeRerun,
 	resolveEpisode,
+	type SharedCheckFailureEpisode,
 	type SharedCheckRepairAttempt,
 	type SharedCheckRepairFailure,
 	type StandingSharedCheckFailureEpisode,
 	stampEpisodeBaseHead,
 } from '../db/repositories/sharedCheckFailuresRepository.js';
+import type { AdjudicatedFailureSignature } from '../db/schema/reviewVerdicts.js';
 import {
 	attributedToOperator,
 	PullRequestOperatorUnavailableError,
@@ -134,6 +145,7 @@ import { operatorHandoffDiagnosis } from '../worker/failure-diagnosis.js';
 import type { MergeResumeResult } from '../worker/merge-automation.js';
 import { RERUN_SETTLE_MS } from './approved-head-checks-rerun.js';
 import { createAndPublishDispatch } from './dispatcher.js';
+import { failureMateriallyChanged, failureSignatureOf } from './failure-signature.js';
 import { findTaskIdForPrBranch } from './pr-branch-task.js';
 
 /** How recent a sighting must be to count toward a shared failure — the red-head leg's lookback. */
@@ -228,8 +240,8 @@ const defaultDeps: SharedCheckFailureDeps = {
 		listRecentCheckFailureObservations(projectId, repository, checks, since),
 	findStandingEpisodes: (projectId, repository, checks, openedAfter) =>
 		findStandingEpisodes(projectId, repository, checks, openedAfter),
-	openEpisode: (projectId, repository, check, expiredAtOrBefore) =>
-		openEpisode(projectId, repository, check, expiredAtOrBefore),
+	openEpisode: (projectId, repository, check, expiredAtOrBefore, failureSignature) =>
+		openEpisode(projectId, repository, check, expiredAtOrBefore, failureSignature),
 	claimEpisodeReport: (episodeId) => claimEpisodeReport(episodeId),
 	stampEpisodeBaseHead: (episodeId, baseHeadSha) => stampEpisodeBaseHead(episodeId, baseHeadSha),
 	createFailedRun: (input) => createFailedRun(input),
@@ -261,8 +273,11 @@ export interface NoteAdjudicatedCheckFailuresInput {
 /**
  * Record this adjudicated red approved head's failing checks, detect any that fail
  * on several pull requests, open and report each such episode once, and answer the
- * checks a standing episode covers. Throws what the database throws — the policy
- * catches it and falls open to its per-head behaviour.
+ * checks a standing episode covers. A check the head fails differently from the
+ * way its standing episode opened on ({@link headFailsDifferently}, issue #1492)
+ * is left out altogether — neither recorded against the episode nor answered as
+ * shared — so the policy judges it per head. Throws what the database throws —
+ * the policy catches it and falls open to its per-head behaviour.
  */
 export async function noteAdjudicatedCheckFailures(
 	input: NoteAdjudicatedCheckFailuresInput,
@@ -279,16 +294,14 @@ export async function noteAdjudicatedCheckFailures(
 	const checks = failing.filter((check) => !repairing.has(check));
 	if (checks.length === 0) return shared;
 
-	const key: CheckFailureHeadKey = {
-		projectId: project.id,
-		repository: project.repo,
-		prNumber,
-		headSha,
-	};
-	await deps.recordCheckFailureObservations(key, checks);
-
+	const signatureOf = headSignatureReader(input);
 	const standing = await deps.findStandingEpisodes(project.id, project.repo, checks, openedAfter);
+	const diverged = new Set<string>();
 	for (const episode of standing) {
+		if (await headFailsDifferently(input, episode, signatureOf)) {
+			diverged.add(episode.checkName);
+			continue;
+		}
 		shared.add(episode.checkName);
 		logger.info('shared check failure: another pull request fails a check already reported', {
 			prNumber,
@@ -298,7 +311,17 @@ export async function noteAdjudicatedCheckFailures(
 		});
 	}
 
-	const unshared = checks.filter((check) => !shared.has(check));
+	const recorded = checks.filter((check) => !diverged.has(check));
+	if (recorded.length === 0) return shared;
+	const key: CheckFailureHeadKey = {
+		projectId: project.id,
+		repository: project.repo,
+		prNumber,
+		headSha,
+	};
+	await deps.recordCheckFailureObservations(key, recorded);
+
+	const unshared = recorded.filter((check) => !shared.has(check));
 	if (unshared.length === 0) return shared;
 	const observations = await deps.listRecentCheckFailureObservations(
 		project.id,
@@ -315,6 +338,7 @@ export async function noteAdjudicatedCheckFailures(
 			project.repo,
 			check,
 			openedAfter,
+			await signatureOf(check),
 		);
 		if (created) await stampOpeningBaseHead(input, episode.id, deps);
 		shared.add(check);
@@ -335,6 +359,70 @@ export async function noteAdjudicatedCheckFailures(
 		await startSharedCheckRepair(input, episode.id, check, affected, diagnosed, deps);
 	}
 	return shared;
+}
+
+/** One check's #1474 failure signature on the head being noted, or `null` when it has none. */
+type HeadSignatureReader = (check: string) => Promise<AdjudicatedFailureSignature | null>;
+
+/**
+ * The head's failure signature per check (issue #1492), read from the provider
+ * on first use and at most once per call — so a head no episode with a signature
+ * covers, and that opens none, costs no read. Each check's signature is the #1474
+ * one (`failureSignatureOf`): the check's latest attempt and the first step it
+ * failed in; `null` when the provider reports no steps. A read that throws gives
+ * no signature, which keeps the episode's absorption as it was.
+ */
+function headSignatureReader(input: NoteAdjudicatedCheckFailuresInput): HeadSignatureReader {
+	let attempts: Promise<CheckAttemptRunner[] | null> | undefined;
+	const read = async (): Promise<CheckAttemptRunner[] | null> => {
+		try {
+			return await input.scm.describeFailedCheckAttempts(input.project, input.headSha);
+		} catch (err) {
+			logger.warn('shared check failure: could not read the failed attempts of this head', {
+				prNumber: input.prNumber,
+				headSha: input.headSha,
+				error: describeError(err),
+			});
+			return null;
+		}
+	};
+	return async (check) => {
+		attempts ??= read();
+		const found = await attempts;
+		return found ? failureSignatureOf(found, [check]) : null;
+	};
+}
+
+/**
+ * Whether this head fails `episode`'s check differently from the failure the
+ * episode opened on (issue #1492): both signatures are known and the head's
+ * latest attempt failed in a concrete step other than the episode's — the #1474
+ * comparison across heads (`failureMateriallyChanged`, `other-head`). Such a head
+ * is a new failure the episode's report does not speak for, so it is diagnosed
+ * per head — Respond-to-CI, then #1474's failure-change re-route — rather than
+ * absorbed. With no signature on either side, or no step failing on either side
+ * (a lost runner on this head or on the one that opened the episode), it is
+ * absorbed as before.
+ */
+async function headFailsDifferently(
+	input: NoteAdjudicatedCheckFailuresInput,
+	episode: SharedCheckFailureEpisode,
+	signatureOf: HeadSignatureReader,
+): Promise<boolean> {
+	if (!episode.failureSignature) return false;
+	const signature = await signatureOf(episode.checkName);
+	if (!signature || !failureMateriallyChanged(episode.failureSignature, signature, 'other-head')) {
+		return false;
+	}
+	logger.info('shared check failure: this head fails the check differently — judging it per head', {
+		prNumber: input.prNumber,
+		headSha: input.headSha,
+		check: episode.checkName,
+		episodeOpenedAt: episode.openedAt.toISOString(),
+		episodeFailure: episode.failureSignature,
+		headFailure: signature,
+	});
+	return true;
 }
 
 /**

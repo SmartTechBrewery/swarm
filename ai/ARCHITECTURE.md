@@ -1393,6 +1393,32 @@ the base branch, plus what SWARM tried — the check re-runs it requested on the
 affected heads (`checks_rerun_attempts`, read through `getApprovedHeadSlot` only
 on this path) and how many heads its CI agent diagnosed.
 
+**A head failing the episode's check differently is diagnosed anew (issue #1492,
+shared failure repair 5/6).** An episode records the failure it opened on —
+`shared_check_failure_episodes.failure_signature` (migration `0107`), the #1474
+`AdjudicatedFailureSignature` of the check on the head whose sighting opened it
+(its latest attempt and first failed step, `failureSignatureOf`), written with the
+row by `openEpisode` so a standing episode keeps its own. When a standing episode
+with a signature covers a check, `noteAdjudicatedCheckFailures` reads this head's
+failed attempts once (`describeFailedCheckAttempts`, memoized per call, no read
+when no signed episode covers it and none opens) and compares with the one
+comparator, `failureMateriallyChanged` (moved to the leaf
+`src/dispatch/failure-signature.ts`, which both modules import), in its
+`other-head` scope: attempt numbers count one head's re-runs and are not
+compared, so a concrete failed step other than the episode's is a different
+failure. Such a check is neither recorded as an observation nor answered shared
+nor fed to detection — exactly as the repair's own checks are — so the policy
+falls through to its per-head behaviour: re-runs, the #1474 failure-change
+re-route to Respond-to-CI, the operator notice, and Resolve problem's red-head
+leg, which finds no observation to skip it on. That holds for the repair pull
+request's own head too, even where its task link is not yet recorded. No
+signature on either side (a provider that reports no steps, an episode opened
+before `0107`, a failed read) or no failed step on either side (a lost runner —
+on this head, or on the head whose sighting opened the episode, which stamps a
+signature with a `null` step that the `other-head` comparison treats as naming
+no step) keeps the absorption unconditional. Still one episode per check: a head that
+fails differently opens no second, concurrent episode.
+
 **A provider that cannot update a branch has a SWARM worker do it (issue #1117,
 merge queue 3/3).** Bitbucket Cloud, gitlab.com and Azure DevOps Services answer
 `updatePullRequestBranch` with a declared `unsupported`, and the merge dispatch
