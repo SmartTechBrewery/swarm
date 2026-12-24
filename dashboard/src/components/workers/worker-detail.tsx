@@ -13,6 +13,7 @@ import { WorkerDeleteCard } from '@/components/workers/worker-delete-card.js';
 import { WorkerDrainCard } from '@/components/workers/worker-drain-card.js';
 import { WorkerEnrollDialog } from '@/components/workers/worker-enroll-dialog.js';
 import { WorkerEnrollmentCard } from '@/components/workers/worker-enrollment-card.js';
+import { WorkerLoginRequiredCard } from '@/components/workers/worker-login-required-card.js';
 import { WorkerOperatorCredentialsCard } from '@/components/workers/worker-operator-credentials-card.js';
 import { WorkerRateLimitCard } from '@/components/workers/worker-rate-limit-card.js';
 import { formatPhase, formatRelativeTime } from '@/lib/format.js';
@@ -715,6 +716,22 @@ function UsageLimitsSection({ worker }: { worker: WorkerDetail }) {
 }
 
 /**
+ * **Login required** (issue #1503) — the machine's live logged-out CLIs, directly
+ * above Usage limits: both say which CLI is not taking work here, but this one needs
+ * a human on the host, so it reads first. Visible to every viewer for the reason
+ * {@link UsageLimitsSection} gives, and absent when no CLI needs a login.
+ */
+function LoginRequiredSection({ worker }: { worker: WorkerDetail }) {
+	if (worker.loginRequiredClis.length === 0) return null;
+	return (
+		<div className={CARD_CLASS}>
+			<h2 className={SECTION_HEADING_CLASS}>Login required</h2>
+			<WorkerLoginRequiredCard loginRequiredClis={worker.loginRequiredClis} />
+		</div>
+	);
+}
+
+/**
  * **Operator source-control credential** (issue #766) — worker-scoped state, so it
  * sits above the per-project blocks, which are also what decide which providers it
  * lists. Owner-only, the same strict flag that gates the rename field and the enroll
@@ -894,6 +911,7 @@ export function WorkerDetailView({
 				)}
 			</div>
 
+			<LoginRequiredSection worker={worker} />
 			<UsageLimitsSection worker={worker} />
 
 			<PoolMembershipSection worker={worker} onChanged={onChanged} />

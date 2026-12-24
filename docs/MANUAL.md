@@ -606,6 +606,12 @@ each `worker '<name>' (<cli>)` that needs a login and how to restore it (for Cla
 `CLAUDE_CODE_OAUTH_TOKEN`). Log the CLI back in on that machine; nothing needs changing
 in SWARM. The record is re-tested by one real run at most once an hour, so the work
 resumes by itself within that hour of the login returning.
+The **Workers** screen is the one persistent place to see it (issue #1503): the roster
+row carries a `LOGIN REQUIRED · <cli>` mark per logged-out CLI, and the machine's
+dashboard page has a **Login required** section, above Usage limits, naming each CLI,
+when it was first and last reported logged out, the headline of the run that recorded
+it, and the fix (`claude auth login` for Claude). Both disappear once the record is
+released or its hourly re-test lapses.
 
 **Updating one from the control plane.** A machine can be asked to move its SWARM
 **install root** to a build and restart into it, instead of pulling by hand on every

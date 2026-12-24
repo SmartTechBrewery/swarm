@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { WorkerCliLoggedOut } from '@/db/repositories/workerCliLoginRequiredRepository.js';
 import type { WorkerCliRateLimit } from '@/db/repositories/workerCliRateLimitsRepository.js';
 import type { AgentCli } from '@/harness/agent-cli.js';
 
@@ -112,9 +113,15 @@ vi.mock('@/db/repositories/workerCliRateLimitsRepository.js', () => ({
 const listActiveWorkerCliLoggedOut = vi.fn<
 	(workerIds: string[], asOf?: Date) => Promise<Map<string, Set<AgentCli>>>
 >(async () => new Map());
+// Its read-model sibling (issue #1503), which the roster and detail views carry.
+const listActiveCliLoggedOutForWorkers = vi.fn<
+	(workerIds: string[], asOf?: Date) => Promise<Map<string, WorkerCliLoggedOut[]>>
+>(async () => new Map());
 vi.mock('@/db/repositories/workerCliLoginRequiredRepository.js', () => ({
 	listActiveWorkerCliLoggedOut: (...args: [string[], (Date | undefined)?]) =>
 		listActiveWorkerCliLoggedOut(...args),
+	listActiveCliLoggedOutForWorkers: (...args: [string[], (Date | undefined)?]) =>
+		listActiveCliLoggedOutForWorkers(...args),
 }));
 // Spread the real module and override the one export: `WorkerBuildSchema` beside it
 // is what `@/identity/worker.js` parses rows with, so a factory returning only the
@@ -974,8 +981,28 @@ describe('listDashboardWorkers (issue #133)', () => {
 			]),
 		);
 
+		// And a live logged-out CLI (issue #1503), for the same reason.
+		listActiveCliLoggedOutForWorkers.mockResolvedValueOnce(
+			new Map([
+				[
+					WORKER_ID,
+					[
+						{
+							workerId: WORKER_ID,
+							cli: 'codex' as AgentCli,
+							observedAt: new Date('2026-07-01T11:00:00Z'),
+							lastObservedAt: new Date('2026-07-01T11:30:00Z'),
+							detail: 'exited with code 1 (authentication failed)',
+						},
+					],
+				],
+			]),
+		);
+
 		const [view] = await listDashboardWorkers(null);
 
+		expect(listActiveCliLoggedOutForWorkers).toHaveBeenCalledTimes(1);
+		expect(view.loginRequiredClis.map((record) => record.cli)).toEqual(['codex']);
 		expect(Object.keys(view).sort()).toEqual(
 			[
 				'capabilities',
@@ -989,6 +1016,9 @@ describe('listDashboardWorkers (issue #133)', () => {
 				// observation rather than an operator's statement: a CLI identifier, two
 				// instants, and the CLI's verbatim reset text. Nothing about what ran.
 				'rateLimits',
+				// Non-secret too (issue #1503): a CLI identifier, two instants, and the
+				// run's own headline — the login an operator has to restore on that host.
+				'loginRequiredClis',
 				'enrollments',
 				'lastSeenAt',
 				'owner',
@@ -1931,6 +1961,26 @@ describe('getDashboardWorkerDetail (issue #477)', () => {
 		expect(detail?.capabilities).toEqual(['claude', 'codex']);
 		expect(detail?.supportedPhases.length).toBeGreaterThan(0);
 		expect(detail?.ownerUserId).toBe(OWNER_ID);
+	});
+
+	// Issue #1503: the detail view carries the machine's live logged-out CLIs, read
+	// for that one machine only.
+	it('carries the machine’s live logged-out CLIs', async () => {
+		getWorkerById.mockResolvedValue(makeWorker());
+		listEnrollmentsForWorker.mockResolvedValue([makeEnrollment()]);
+		const record = {
+			workerId: WORKER_ID,
+			cli: 'claude' as AgentCli,
+			observedAt: new Date('2026-07-01T11:00:00Z'),
+			lastObservedAt: new Date('2026-07-01T11:30:00Z'),
+			detail: null,
+		};
+		listActiveCliLoggedOutForWorkers.mockResolvedValueOnce(new Map([[WORKER_ID, [record]]]));
+
+		const detail = await getDashboardWorkerDetail(WORKER_ID, null);
+
+		expect(listActiveCliLoggedOutForWorkers).toHaveBeenCalledWith([WORKER_ID]);
+		expect(detail?.loginRequiredClis).toEqual([record]);
 	});
 
 	// Issue #946 — the roster phase 1 unlocked: one worker per repository, several per

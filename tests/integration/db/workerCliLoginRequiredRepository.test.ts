@@ -5,6 +5,7 @@ import { getDb } from '../../../src/db/client.js';
 import { createUser } from '../../../src/db/repositories/usersRepository.js';
 import {
 	CLI_LOGIN_RECHECK_MS,
+	listActiveCliLoggedOutForWorkers,
 	listActiveWorkerCliLoggedOut,
 	recordWorkerCliLoggedOut,
 } from '../../../src/db/repositories/workerCliLoginRequiredRepository.js';
@@ -129,6 +130,53 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 			expect(live.get(workerId)).toEqual(new Set(['claude', 'codex']));
 			expect(live.get(otherWorkerId)).toEqual(new Set(['claude']));
 			expect(await listActiveWorkerCliLoggedOut([], NOW)).toEqual(new Map());
+		});
+
+		// Issue #1503: the Workers screen's read — whole rows, grouped, ordered by CLI.
+		it('lists live rows per worker in CLI order, skipping lapsed ones', async () => {
+			await recordWorkerCliLoggedOut({
+				workerId,
+				cli: 'codex',
+				observedAt: NOW,
+				detail: 'codex headline',
+			});
+			await recordWorkerCliLoggedOut({ workerId, cli: 'claude', observedAt: NOW });
+			await recordWorkerCliLoggedOut({
+				workerId,
+				cli: 'claude',
+				observedAt: TEN_MINUTES_LATER,
+				detail: 'claude headline',
+			});
+			await recordWorkerCliLoggedOut({ workerId: otherWorkerId, cli: 'claude', observedAt: NOW });
+
+			const live = await listActiveCliLoggedOutForWorkers([workerId, otherWorkerId], NOW);
+
+			expect(live.get(workerId)).toEqual([
+				{
+					workerId,
+					cli: 'claude',
+					observedAt: NOW,
+					lastObservedAt: TEN_MINUTES_LATER,
+					detail: 'claude headline',
+				},
+				{
+					workerId,
+					cli: 'codex',
+					observedAt: NOW,
+					lastObservedAt: NOW,
+					detail: 'codex headline',
+				},
+			]);
+			expect(live.get(otherWorkerId)?.map((row) => row.cli)).toEqual(['claude']);
+
+			// Past the first observation's backstop, only the refreshed claude row is live.
+			const lapsed = await listActiveCliLoggedOutForWorkers(
+				[workerId, otherWorkerId],
+				PAST_THE_BACKSTOP,
+			);
+			expect(lapsed.get(workerId)?.map((row) => row.cli)).toEqual(['claude']);
+			expect(lapsed.has(otherWorkerId)).toBe(false);
+			expect(await listActiveCliLoggedOutForWorkers([], NOW)).toEqual(new Map());
 		});
 
 		it('cascades a deregistered worker’s rows away with it', async () => {

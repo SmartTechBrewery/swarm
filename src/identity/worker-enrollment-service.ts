@@ -73,7 +73,11 @@ import { listMembersForProject } from '../db/repositories/projectMembersReposito
 import { findProjectRecordByIdFromDb } from '../db/repositories/projectsRepository.js';
 import { getRunByIdFromDb, isPipelineRun } from '../db/repositories/runsRepository.js';
 import { getUserById } from '../db/repositories/usersRepository.js';
-import { listActiveWorkerCliLoggedOut } from '../db/repositories/workerCliLoginRequiredRepository.js';
+import {
+	listActiveCliLoggedOutForWorkers,
+	listActiveWorkerCliLoggedOut,
+	type WorkerCliLoggedOut,
+} from '../db/repositories/workerCliLoginRequiredRepository.js';
 import {
 	listActiveCliRateLimitsForWorker,
 	listActiveCliRateLimitsForWorkers,
@@ -650,6 +654,19 @@ export interface DashboardWorkerView {
 	 */
 	rateLimits: WorkerCliRateLimit[];
 	/**
+	 * The machine's **live logged-out CLIs** (issue #1503, over issue #1500's record)
+	 * — one entry per CLI whose own run said it is not logged in and whose backstop
+	 * has not lapsed, `[]` when every CLI is logged in as far as SWARM knows.
+	 *
+	 * Beside `rateLimits` rather than folded into it: a cool-down ends by itself at an
+	 * instant the CLI named, while a lost login ends only when a human logs the CLI
+	 * back in on that host — so this one *is* an action item, and the Workers screen
+	 * says so. Non-secret: a CLI identifier, two instants, and the run's headline.
+	 * Batched for the roster exactly as `rateLimits` is
+	 * (`listActiveCliLoggedOutForWorkers`), never one read per row.
+	 */
+	loginRequiredClis: WorkerCliLoggedOut[];
+	/**
 	 * The SWARM build the machine's daemon declared it is running (issue #925) — the
 	 * commit its install root is on (or was stamped with, issue #1285) plus the dirty
 	 * flag — or `null` when it declared none (a machine that never connected, a daemon
@@ -893,6 +910,8 @@ export async function listDashboardWorkers(
 	// N+1 on a screen that polls, and rows judged `asOf` different instants would let
 	// one lapsing mid-roster render inconsistently.
 	const rateLimits = await listActiveCliRateLimitsForWorkers(allWorkers.map((w) => w.id));
+	// The same one-query-per-roster read for logged-out CLIs (issue #1503).
+	const loggedOut = await listActiveCliLoggedOutForWorkers(allWorkers.map((w) => w.id));
 	const views: DashboardWorkerView[] = [];
 	for (const worker of allWorkers) {
 		const enrollments = await listEnrollmentsForWorker(worker.id);
@@ -909,6 +928,7 @@ export async function listDashboardWorkers(
 				accessible,
 				controlPlaneBuild,
 				rateLimits.get(worker.id) ?? [],
+				loggedOut.get(worker.id) ?? [],
 			),
 		);
 	}
@@ -1000,6 +1020,7 @@ export async function getDashboardWorkerDetail(
 		accessible,
 		controlPlaneBuild,
 		await listActiveCliRateLimitsForWorker(worker.id),
+		(await listActiveCliLoggedOutForWorkers([worker.id])).get(worker.id) ?? [],
 	);
 	return {
 		...row,
@@ -1055,6 +1076,7 @@ async function assembleDashboardWorker(
 	accessible: Set<string> | null,
 	controlPlaneBuild: WorkerBuild | undefined,
 	rateLimits: WorkerCliRateLimit[],
+	loginRequiredClis: WorkerCliLoggedOut[],
 ): Promise<DashboardWorkerView> {
 	const ownerUser = await getUserById(worker.ownerUserId);
 	const liveSession = await getLiveSessionForWorker(worker.id);
@@ -1080,6 +1102,7 @@ async function assembleDashboardWorker(
 		// about in one query, so an assembler-side read would re-introduce the N+1 the
 		// batched repository read exists to avoid.
 		rateLimits,
+		loginRequiredClis,
 		build: worker.build,
 		version: worker.version,
 		buildIsCurrent: buildMatchesControlPlane(worker.build, controlPlaneBuild),

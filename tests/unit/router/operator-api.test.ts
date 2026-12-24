@@ -88,6 +88,8 @@ beforeEach(() => {
 		// Issue #988 — likewise: the cool-down list is shaped for the wire, so a stub
 		// omitting it would be a view the service never produces.
 		rateLimits: [],
+		// Issue #1503 — the logged-out CLI list is shaped for the wire the same way.
+		loginRequiredClis: [],
 		enrollments: [],
 	});
 	getWorker.mockReset();

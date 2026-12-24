@@ -137,6 +137,7 @@ function makeWorker(overrides: Partial<WorkerDetail> = {}): WorkerDetail {
 		// No live CLI cool-down (issue #988) — the marked exception is a machine whose
 		// own CLI reported a spent usage allowance.
 		rateLimits: [],
+		loginRequiredClis: [],
 		// Never asked to update: no pending request (issue #978) and no history (#977).
 		update: null,
 		currentRun: null,
@@ -381,6 +382,34 @@ describe('WorkerDetailView sections (issue #477)', () => {
  * viewer who may not restart someone else's daemon is never offered the button
  * that would.
  */
+// Issue #1503: a machine's logged-out CLIs get their own section, for every viewer.
+describe('WorkerDetailView login required', () => {
+	it('shows a Login required section naming each logged-out CLI, even to a non-owner', () => {
+		renderWorker({
+			viewerIsOwner: false,
+			loginRequiredClis: [
+				{
+					cli: 'claude',
+					observedAt: NOW.toISOString(),
+					lastObservedAt: NOW.toISOString(),
+					detail: null,
+				},
+			],
+		});
+
+		expect(
+			within(section('Login required')).getByRole('heading', {
+				name: 'claude is logged out on this machine',
+			}),
+		).toBeDefined();
+	});
+
+	it('shows no Login required section when every CLI is logged in', () => {
+		renderWorker();
+		expect(screen.queryByRole('heading', { name: 'Login required' })).toBeNull();
+	});
+});
+
 describe('WorkerDetailView update action', () => {
 	/** The action's own button, scoped to the card it lives in. */
 	function updateButton(): HTMLButtonElement {
