@@ -1224,7 +1224,7 @@ head at 1 h, 3 h and 6 h** (issue #1491, shared failure repair 4/6). Without it,
 time-dependent or environmental failure stayed blocked until the base moved or
 the episode expired after 24 h. `resumeSharedCheckFailures` hands an episode whose
 base head is still the stamped one to `advanceSpacedRerun`, which decides with
-the pure `spacedRerunStep` off five episode columns (migration `0107`):
+the pure `spacedRerunStep` off five episode columns (migration `0109`):
 `rerun_count` (`int default 0`), `last_rerun_at`, `rerun_pr_number`,
 `rerun_head_sha` and `last_rerun_result` (`passed` / `failed`, `null` while
 awaited). A re-run is **due** when none awaits its verdict and `now - opened_at`
@@ -1252,11 +1252,26 @@ pull request. `defer` or a failed read leaves the verdict for the next pass, and
 an awaited verdict holds the next attempt back. The episode's check among the
 failed checks records `failed` (`recordEpisodeRerunResult`, written once) and the
 episode keeps standing. A *different* failure is not judged here. Otherwise the
-check passed: `resumeAffectedHeads` resumes every affected head exactly as
-`base-advanced` does (same `merge-resume:<episodeId>:<reviewRunId>` key), and only
-once every head is settled is the verdict recorded `passed` and the episode
-resolved `rerun-passed` (`SharedCheckFailureResolution`). An unsettled head leaves
-the verdict awaited, so the next pass reads it again and retries. The approved-head
+check passed, and `resumeAffectedHeads` tries every affected head once more (open
+on its sighted head, not handed to the operator). The re-run head goes through
+merge automation's resume exactly as `base-advanced` does (same
+`merge-resume:<episodeId>:<reviewRunId>` key). Every *other* head is still red
+on a base that has not moved, so that resume alone would find it up to date and
+refuse it again (`resumeAfterBaseAdvance` only helps a head that is behind) —
+and that refusal, adjudicated against a resolved episode, could open a fresh
+one. So `rerunAffectedHead` re-runs the check on it too, through the same
+`runAsPullRequestOperator` + `rerunFailedChecks` call, and on `requested`
+releases its PR+SHA claim so its own green `checks` event re-arms its merge.
+`provider-error` (or a throw) leaves that head unsettled. `nothing-to-rerun`,
+`unsupported` or no operator fall back to merge automation's resume. Only once
+every head is settled is the verdict recorded `passed` and the episode resolved
+`rerun-passed` (`SharedCheckFailureResolution`). An unsettled head leaves the
+verdict awaited, so the next pass reads it again and retries. Afterwards
+`noteAdjudicatedCheckFailures` drops every sighting of a check made at or before
+its latest `rerun-passed` resolution (`findRerunPassedResolutions`,
+`sightingsSinceRerunPassed`), so a head refused on its old red while its own
+re-run is still on its way cannot pull the disproved sightings into a new
+episode; only sightings recorded since count. The approved-head
 policy needs no change. While the episode stands, the re-run's red `checks` event
 meets the standing episode and answers `shared-failure`, which spends no per-head
 re-run, writes no notice and schedules no re-read, so it neither cancels nor

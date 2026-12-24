@@ -24,7 +24,8 @@
  * episode's check ({@link claimEpisodeRerun}), its rollback when the provider could
  * not be asked ({@link releaseEpisodeRerun}), and the re-run's verdict
  * ({@link recordEpisodeRerunResult}); a passing one resolves the episode
- * `rerun-passed` through {@link resolveEpisode}.
+ * `rerun-passed` through {@link resolveEpisode}, and that resolution is read back
+ * ({@link findRerunPassedResolutions}) so the sightings it disproved open nothing.
  *
  * The dashboard's view of that repair (issue #1493) reads it back: the episode a
  * report run belongs to ({@link listSharedCheckReportEpisodeIds}) and each
@@ -426,6 +427,43 @@ export async function recordEpisodeRepair(
 		.update(sharedCheckFailureEpisodes)
 		.set({ repairWorkItemId: repair.workItemId, repairTaskId: repair.taskId })
 		.where(eq(sharedCheckFailureEpisodes.id, episodeId));
+}
+
+/**
+ * When each of `checks` last had an episode resolved `rerun-passed` at or after
+ * `resolvedAfter` (issue #1491) — a check with none is absent. Read so a sighting
+ * made before a spaced re-run proved the failure transient cannot open a fresh
+ * episode straight after it.
+ */
+export async function findRerunPassedResolutions(
+	projectId: string,
+	repository: string,
+	checks: readonly string[],
+	resolvedAfter: Date,
+): Promise<Map<string, Date>> {
+	const latest = new Map<string, Date>();
+	if (checks.length === 0) return latest;
+	const rows = await getDb()
+		.select({
+			checkName: sharedCheckFailureEpisodes.checkName,
+			resolvedAt: sharedCheckFailureEpisodes.resolvedAt,
+		})
+		.from(sharedCheckFailureEpisodes)
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.projectId, projectId),
+				eq(sharedCheckFailureEpisodes.repository, repository),
+				inArray(sharedCheckFailureEpisodes.checkName, [...checks]),
+				eq(sharedCheckFailureEpisodes.resolution, 'rerun-passed'),
+				gte(sharedCheckFailureEpisodes.resolvedAt, resolvedAfter),
+			),
+		);
+	for (const { checkName, resolvedAt } of rows) {
+		if (!resolvedAt) continue;
+		const known = latest.get(checkName);
+		if (!known || resolvedAt > known) latest.set(checkName, resolvedAt);
+	}
+	return latest;
 }
 
 /**

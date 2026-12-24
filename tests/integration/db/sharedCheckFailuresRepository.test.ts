@@ -7,6 +7,7 @@ import {
 	claimEpisodeReport,
 	claimEpisodeRerun,
 	claimNextEpisodeRepairAttempt,
+	findRerunPassedResolutions,
 	findStandingEpisodeCheckForHead,
 	findStandingEpisodeRepairTasks,
 	findStandingEpisodes,
@@ -241,6 +242,32 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		const [row] = await getDb().select().from(sharedCheckFailureEpisodes);
 		expect(row?.resolution).toBe('rerun-passed');
 		expect(await claimEpisodeRerun(episode.id, 2, { prNumber: '10', headSha: 'h10' })).toBe(false);
+	});
+
+	it('reads when each check last resolved rerun-passed, and nothing for another resolution', async () => {
+		const verify = (await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo())).episode;
+		const lint = (await openEpisode(PROJECT_ID, REPO, 'lint', longAgo())).episode;
+		await openEpisode(PROJECT_ID, REPO, 'build', longAgo());
+		await resolveEpisode(verify.id, 'rerun-passed');
+		await resolveEpisode(lint.id, 'base-advanced');
+
+		const resolutions = await findRerunPassedResolutions(
+			PROJECT_ID,
+			REPO,
+			['Verify', 'lint', 'build'],
+			longAgo(),
+		);
+		const [row] = await getDb()
+			.select()
+			.from(sharedCheckFailureEpisodes)
+			.where(eq(sharedCheckFailureEpisodes.id, verify.id));
+		expect([...resolutions.keys()]).toEqual(['Verify']);
+		expect(resolutions.get('Verify')).toEqual(row?.resolvedAt);
+		// Outside the window, and for an unknown check, there is none.
+		expect(
+			await findRerunPassedResolutions(PROJECT_ID, REPO, ['Verify'], new Date(Date.now() + HOUR)),
+		).toEqual(new Map());
+		expect(await findRerunPassedResolutions(PROJECT_ID, REPO, [], longAgo())).toEqual(new Map());
 	});
 
 	it('hands a spaced re-run claim back to the state it was taken from', async () => {

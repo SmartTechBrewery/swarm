@@ -1942,10 +1942,17 @@ a pull request when all of these hold:
   While the base branch has **not** moved, SWARM re-runs the failing check itself
   on one of those pull requests, about 1, 3 and 6 hours after it reported the
   shared failure (issue #1491). It picks the newest one still open on the head it
-  saw failing and not already handed to you. If that re-run passes, SWARM tries
-  every affected pull request once more, exactly as when the base advances, and
-  closes the shared failure. A time-dependent or environmental failure therefore
-  does not hold them for the full 24 hours. If the re-run fails, the shared
+  saw failing and not already handed to you. If that re-run passes, SWARM re-runs
+  the same failing checks on every other affected pull request still open on the
+  head it saw failing (and not handed to you), so each one's own green result
+  carries it on to merge, and closes the shared failure. The pull request it
+  re-ran first is resumed as when the base advances. A time-dependent or
+  environmental failure therefore does not hold them for the full 24 hours. If
+  one of those re-runs could not be requested (the provider answered with an
+  error), the shared failure stays open and SWARM tries again five minutes later.
+  Where the provider cannot re-run checks at all, that pull request is resumed as
+  when the base advances instead. The failure sightings the passing re-run
+  disproved cannot open a new shared failure afterwards; only fresh ones can. If the re-run fails, the shared
   failure stays open for the next one. After the third, it stays open until the
   base moves or the 24 hours run out. A re-run SWARM could not request (the
   provider answered with an error) is tried again five minutes later.

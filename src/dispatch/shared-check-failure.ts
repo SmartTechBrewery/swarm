@@ -102,6 +102,7 @@ import {
 	claimEpisodeRepair,
 	claimEpisodeReport,
 	claimEpisodeRerun,
+	findRerunPassedResolutions,
 	findStandingEpisodeRepairTasks,
 	findStandingEpisodes,
 	listEpisodeAffectedHeads,
@@ -206,6 +207,8 @@ export function sharedCheckCandidates(
 export interface SharedCheckFailureDeps {
 	recordCheckFailureObservations: typeof recordCheckFailureObservations;
 	listRecentCheckFailureObservations: typeof listRecentCheckFailureObservations;
+	/** The checks a spaced re-run just proved transient (issue #1491). */
+	findRerunPassedResolutions: typeof findRerunPassedResolutions;
 	findStandingEpisodes: typeof findStandingEpisodes;
 	openEpisode: typeof openEpisode;
 	claimEpisodeReport: typeof claimEpisodeReport;
@@ -238,6 +241,8 @@ const defaultDeps: SharedCheckFailureDeps = {
 	recordCheckFailureObservations: (key, checks) => recordCheckFailureObservations(key, checks),
 	listRecentCheckFailureObservations: (projectId, repository, checks, since) =>
 		listRecentCheckFailureObservations(projectId, repository, checks, since),
+	findRerunPassedResolutions: (projectId, repository, checks, resolvedAfter) =>
+		findRerunPassedResolutions(projectId, repository, checks, resolvedAfter),
 	findStandingEpisodes: (projectId, repository, checks, openedAfter) =>
 		findStandingEpisodes(projectId, repository, checks, openedAfter),
 	openEpisode: (projectId, repository, check, expiredAtOrBefore, failureSignature) =>
@@ -323,11 +328,10 @@ export async function noteAdjudicatedCheckFailures(
 
 	const unshared = recorded.filter((check) => !shared.has(check));
 	if (unshared.length === 0) return shared;
-	const observations = await deps.listRecentCheckFailureObservations(
-		project.id,
-		project.repo,
-		unshared,
-		new Date(now - SHARED_CHECK_WINDOW_MS),
+	const windowStart = new Date(now - SHARED_CHECK_WINDOW_MS);
+	const observations = sightingsSinceRerunPassed(
+		await deps.listRecentCheckFailureObservations(project.id, project.repo, unshared, windowStart),
+		await deps.findRerunPassedResolutions(project.id, project.repo, unshared, windowStart),
 	);
 	const current: AffectedHead = { prNumber, headSha };
 	for (const [check, others] of sharedCheckCandidates(observations, current, unshared)) {
@@ -359,6 +363,23 @@ export async function noteAdjudicatedCheckFailures(
 		await startSharedCheckRepair(input, episode.id, check, affected, diagnosed, deps);
 	}
 	return shared;
+}
+
+/**
+ * Drop each sighting made at or before its check's latest `rerun-passed`
+ * resolution (issue #1491): a spaced re-run proved that failure transient, so a
+ * head refused on its old red straight afterwards — while its own re-run is still
+ * on its way — must not count those disproved sightings toward a fresh episode.
+ * A sighting recorded since (this head's own, refreshed by this call) still counts.
+ */
+function sightingsSinceRerunPassed(
+	observations: readonly CheckFailureObservation[],
+	rerunPassed: ReadonlyMap<string, Date>,
+): CheckFailureObservation[] {
+	return observations.filter((observation) => {
+		const resolvedAt = rerunPassed.get(observation.checkName);
+		return !resolvedAt || observation.observedAt > resolvedAt;
+	});
 }
 
 /** One check's #1474 failure signature on the head being noted, or `null` when it has none. */
@@ -1268,18 +1289,24 @@ export async function resumeSharedCheckFailures(
  * failing on (one provider read), and only one SWARM has not already handed to the
  * operator — the #1128 notice is the operator's, not something a base push undoes.
  *
+ * Each qualifying head is handed to `resumeHead` — merge automation's resume
+ * ({@link resumeHeadMerge}) by default; the `rerun-passed` path passes its own
+ * ({@link evaluateSpacedRerun}).
+ *
  * Answers whether every head is **settled** — resumed, already resumed, closed,
  * moved to another head, handed to the operator, or with no stopped approval to
  * resume — so the caller may resolve the episode. A head whose read throws, or
- * whose resume answers `failed` / `dispatch-active`, is unsettled: the loop still
- * carries on to the other heads, but the episode keeps standing for the next pass.
- * A throw from reading the affected heads themselves reaches the caller, which
- * leaves the episode standing too.
+ * that `resumeHead` answers unsettled, is unsettled: the loop still carries on to
+ * the other heads, but the episode keeps standing for the next pass. A throw from
+ * reading the affected heads themselves reaches the caller, which leaves the
+ * episode standing too.
  */
 async function resumeAffectedHeads(
 	input: ResumeSharedCheckFailuresInput,
 	episode: StandingSharedCheckFailureEpisode,
 	deps: SharedCheckResumeDeps,
+	resumeHead: (head: ResumeAffectedHead) => Promise<boolean> = (head) =>
+		resumeHeadMerge(input, head),
 ): Promise<boolean> {
 	const { project } = input;
 	let settled = true;
@@ -1313,14 +1340,7 @@ async function resumeAffectedHeads(
 				});
 				continue;
 			}
-			const result = await input.resumeMerge({ ...head, episodeId: episode.id, project });
-			if (UNSETTLED_RESUME_RESULTS.has(result)) {
-				logger.warn('shared check failure: affected pull request not resumed this pass', {
-					...context,
-					result,
-				});
-				settled = false;
-			}
+			if (!(await resumeHead({ ...head, episodeId: episode.id, project }))) settled = false;
 		} catch (err) {
 			logger.warn('shared check failure: could not resume an affected pull request', {
 				...context,
@@ -1330,6 +1350,68 @@ async function resumeAffectedHeads(
 		}
 	}
 	return settled;
+}
+
+/**
+ * Hand one affected head to merge automation's resume; answers whether it is
+ * settled — anything but `failed` / `dispatch-active`.
+ */
+async function resumeHeadMerge(
+	input: ResumeSharedCheckFailuresInput,
+	head: ResumeAffectedHead,
+): Promise<boolean> {
+	const result = await input.resumeMerge(head);
+	if (!UNSETTLED_RESUME_RESULTS.has(result)) return true;
+	logger.warn('shared check failure: affected pull request not resumed this pass', {
+		episodeId: head.episodeId,
+		prNumber: head.prNumber,
+		headSha: head.headSha,
+		result,
+	});
+	return false;
+}
+
+/**
+ * Try one affected head once more after a spaced re-run passed on *another* head
+ * (issue #1491). The base has not moved, so merge automation's resume alone would
+ * find this head up to date and still red — the check was only re-run on the
+ * representative — and refuse it again. So the episode's check is re-run here too,
+ * as the head's operator, and the head's PR+SHA claim released, exactly as for the
+ * representative: its green `checks` event then re-arms its merge.
+ *  - `provider-error` (or a throw) → unsettled: the verdict stays awaited and the
+ *    next pass tries again;
+ *  - `requested` → settled;
+ *  - anything else (`nothing-to-rerun` — no check is red on it any more —,
+ *    `unsupported`, no operator to re-run as) → merge automation's resume, as
+ *    `base-advanced` does: a green head merges, and one still red is refused into
+ *    the per-head policy, which the resolved episode's sightings cannot pull back
+ *    into a fresh episode ({@link noteAdjudicatedCheckFailures}).
+ */
+async function rerunAffectedHead(
+	input: ResumeSharedCheckFailuresInput,
+	head: ResumeAffectedHead,
+	deps: SharedCheckResumeDeps,
+): Promise<boolean> {
+	const context = { episodeId: head.episodeId, prNumber: head.prNumber, headSha: head.headSha };
+	const outcome = await rerunHeadAsOperator(input, head, deps);
+	if (outcome.status === 'provider-error') {
+		logger.warn(
+			'shared check failure: could not re-run the check on an affected head — retrying next pass',
+			{ ...context, error: outcome.message },
+		);
+		return false;
+	}
+	if (outcome.status === 'requested') {
+		await deps.releaseReviewDispatch(
+			buildReviewDispatchKey(input.project.repo, head.prNumber, head.headSha),
+		);
+		logger.info('shared check failure: re-ran the passed shared check on an affected head', {
+			...context,
+			rerunChecks: outcome.checks,
+		});
+		return true;
+	}
+	return resumeHeadMerge(input, head);
 }
 
 /**
@@ -1444,23 +1526,7 @@ async function requestSpacedRerun(
 		);
 		return;
 	}
-	let outcome: RerunFailedChecksOutcome;
-	try {
-		// A write made for the pull request's author, so it runs as the operator whose
-		// worker produced it (issue #1249) — the approved-head policy's own call.
-		outcome = await deps.runAsPullRequestOperator(project, head.prNumber, async (operator) => {
-			const answer = await input.scm.rerunFailedChecks(project, head.headSha, 'implementer');
-			return answer.status === 'provider-error'
-				? { ...answer, message: attributedToOperator(answer.message, operator) }
-				: answer;
-		});
-	} catch (err) {
-		outcome =
-			err instanceof PullRequestOperatorUnavailableError
-				? { status: 'unsupported', message: err.message }
-				: // The contract never throws; this keeps a provider that does from escaping.
-					{ status: 'provider-error', message: describeError(err) };
-	}
+	const outcome = await rerunHeadAsOperator(input, head, deps);
 	if (outcome.status === 'provider-error') {
 		await deps.releaseEpisodeRerun(episode);
 		logger.warn('shared check failure: could not request the spaced re-run — retrying next pass', {
@@ -1488,6 +1554,32 @@ async function requestSpacedRerun(
 			...('message' in outcome ? { reason: outcome.message } : {}),
 		},
 	);
+}
+
+/**
+ * Re-run a head's failed checks as the operator whose worker produced its pull
+ * request — a write made for the author (issue #1249), the approved-head policy's
+ * own call. Never throws: no operator to re-run as answers `unsupported`, and a
+ * provider that throws despite its contract answers `provider-error`.
+ */
+async function rerunHeadAsOperator(
+	input: ResumeSharedCheckFailuresInput,
+	head: AffectedHead,
+	deps: SharedCheckResumeDeps,
+): Promise<RerunFailedChecksOutcome> {
+	const { project } = input;
+	try {
+		return await deps.runAsPullRequestOperator(project, head.prNumber, async (operator) => {
+			const answer = await input.scm.rerunFailedChecks(project, head.headSha, 'implementer');
+			return answer.status === 'provider-error'
+				? { ...answer, message: attributedToOperator(answer.message, operator) }
+				: answer;
+		});
+	} catch (err) {
+		return err instanceof PullRequestOperatorUnavailableError
+			? { status: 'unsupported', message: err.message }
+			: { status: 'provider-error', message: describeError(err) };
+	}
 }
 
 /**
@@ -1540,12 +1632,14 @@ async function pickSpacedRerunHead(
  *  - still running (`defer`), or the read failed → nothing; the next pass reads it;
  *  - the episode's check failed → recorded `failed`, and the episode keeps
  *    standing for the next attempt (a *different* failure is not judged here);
- *  - otherwise the check passed → every affected head is resumed exactly as
- *    `base-advanced` resumes them ({@link resumeAffectedHeads}, the same
- *    `merge-resume:<episodeId>:<reviewRunId>` once-only key), and only once every
- *    head is settled is the verdict recorded `passed` and the episode resolved
- *    `rerun-passed` — an unsettled head leaves the verdict awaited, so the next
- *    pass reads it again and retries.
+ *  - otherwise the check passed → every affected head is tried once more
+ *    ({@link resumeAffectedHeads}): the re-run head through merge automation's
+ *    resume (the same `merge-resume:<episodeId>:<reviewRunId>` once-only key
+ *    `base-advanced` uses), every other one by re-running the check on it too
+ *    ({@link rerunAffectedHead}) — on an unmoved base the resume alone would
+ *    refuse it again. Only once every head is settled is the verdict recorded
+ *    `passed` and the episode resolved `rerun-passed` — an unsettled head leaves
+ *    the verdict awaited, so the next pass reads it again and retries.
  */
 async function evaluateSpacedRerun(
 	input: ResumeSharedCheckFailuresInput,
@@ -1591,7 +1685,11 @@ async function evaluateSpacedRerun(
 		return;
 	}
 	logger.info('shared check failure: the spaced re-run passed — resuming affected heads', context);
-	if (!(await resumeAffectedHeads(input, episode, deps))) {
+	const resumeHead = (head: ResumeAffectedHead) =>
+		head.prNumber === prNumber && head.headSha === headSha
+			? resumeHeadMerge(input, head)
+			: rerunAffectedHead(input, head, deps);
+	if (!(await resumeAffectedHeads(input, episode, deps, resumeHead))) {
 		logger.warn(
 			'shared check failure: an affected head could not be settled — episode stands, retrying next pass',
 			context,
