@@ -493,7 +493,12 @@ export type WorkerAvailabilityCause =
 	/** Its authenticated `/worker/stream` socket opened on this router. */
 	| 'connected'
 	/** A dispatch bound to it settled, releasing its execution claim. */
-	| 'capacity-freed';
+	| 'capacity-freed'
+	/**
+	 * Its own login check found a CLI logged in again and released that CLI's
+	 * logged-out record (issue #1501), so `worker-cli-logged-out` waits can route.
+	 */
+	| 'cli-login-restored';
 
 /**
  * After a worker becomes available — it connected, or a dispatch bound to it

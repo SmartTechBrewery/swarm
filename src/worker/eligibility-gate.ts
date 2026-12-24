@@ -571,9 +571,10 @@ const AVAILABILITY_REFUSAL: Record<DispatchIneligibilityReason, boolean> = {
 	// `deferralWaitReason` keys that off this reason directly, ahead of this flag.
 	'cli-rate-limited': true,
 	// Availability-shaped (issue #1500): nothing about the pairing is structurally
-	// wrong, and the record releases itself (today at its coded backstop, later on a
-	// worker-side login check), so the wait ends without any SWARM change. `true` is
-	// also what lets a release or another machine connecting wake the row promptly
+	// wrong, and the record releases itself (on the worker's own login check, issue
+	// #1501, or at its coded backstop for a CLI that cannot be checked), so the wait
+	// ends without any SWARM change. `true` is also what lets that release
+	// (`cli-login-restored`) or another machine connecting wake the row promptly
 	// rather than on the next timed re-check. Its wait reason is its own,
 	// `worker-cli-logged-out`, keyed off this reason ahead of the flag.
 	'cli-logged-out': true,

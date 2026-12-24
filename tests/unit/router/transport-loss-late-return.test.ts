@@ -238,6 +238,8 @@ function deliveryDeps(
 		},
 		scheduleFollowUpReview: vi.fn(),
 		persistCliQuota: vi.fn(),
+		releaseCliLoggedOut: vi.fn(),
+		promoteAvailabilityWaits: vi.fn(),
 		recordWorkerUpdateReport: vi.fn(),
 		recordWorktreeSweepReport: vi.fn(),
 		settleCheckoutDiscard: vi.fn().mockResolvedValue(true),
