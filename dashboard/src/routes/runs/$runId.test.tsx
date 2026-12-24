@@ -172,6 +172,23 @@ describe('FailureDiagnosisCallout (issue #269)', () => {
 			expect(screen.getByText('No repair')).toBeDefined();
 		});
 
+		it('shows an exhausted repair as needing a person, with the last attempt linked', () => {
+			render(
+				<FailureDiagnosisCallout
+					diagnosis={REPORT}
+					sharedCheckRepair={{
+						state: 'exhausted',
+						prUrl: 'https://github.com/acme/widgets/pull/1503',
+					}}
+				/>,
+			);
+			expect(screen.getByText('Repair exhausted')).toBeDefined();
+			expect(screen.getByText(/ran out of repair attempts/)).toBeDefined();
+			expect(screen.getByRole('link').getAttribute('href')).toBe(
+				'https://github.com/acme/widgets/pull/1503',
+			);
+		});
+
 		it('shows no repair line when the server returned none, or on another diagnosis', () => {
 			const { rerender } = render(
 				<FailureDiagnosisCallout diagnosis={REPORT} sharedCheckRepair={null} />,

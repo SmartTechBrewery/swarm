@@ -270,7 +270,19 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 			new Map([[report, episode.id]]),
 		);
 		expect(await readEpisodeRepairs([episode.id])).toEqual(
-			new Map([[episode.id, { repairWorkItemId: null, repairTaskId: null, runs: [] }]]),
+			new Map([
+				[
+					episode.id,
+					{
+						repairWorkItemId: null,
+						repairTaskId: null,
+						repairAttempts: 0,
+						repairMergedAt: null,
+						repairExhaustedReportedAt: null,
+						runs: [],
+					},
+				],
+			]),
 		);
 
 		await recordEpisodeRepair(episode.id, { workItemId: 'card-1', taskId: '900' });
@@ -292,6 +304,9 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		expect(repair).toEqual({
 			repairWorkItemId: 'card-1',
 			repairTaskId: '900',
+			repairAttempts: 0,
+			repairMergedAt: null,
+			repairExhaustedReportedAt: null,
 			runs: [
 				{
 					phase: 'review',
@@ -355,6 +370,10 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 			expect(await markEpisodeRepairMerged(episode.id, '900')).toBe(false);
 			const [listed] = await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo());
 			expect(listed?.repairMergedAt).toBeInstanceOf(Date);
+			// issue #1493 — the dashboard's read sees the same merge record.
+			expect(
+				(await readEpisodeRepairs([episode.id])).get(episode.id)?.repairMergedAt,
+			).toBeInstanceOf(Date);
 		});
 
 		it('lets one caller claim the next attempt, appending the failed one and clearing the repair', async () => {
@@ -380,6 +399,13 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 			});
 			// With no active repair it is no longer followed up …
 			expect(await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo())).toEqual([]);
+			// … while the dashboard's read still sees the attempt count (issue #1493).
+			expect((await readEpisodeRepairs([episode.id])).get(episode.id)).toMatchObject({
+				repairWorkItemId: null,
+				repairTaskId: null,
+				repairAttempts: 2,
+				repairMergedAt: null,
+			});
 
 			// … until the next card is recorded; a stale claim on the old task loses.
 			await recordEpisodeRepair(episode.id, { workItemId: 'card-2', taskId: '902' });
@@ -408,6 +434,12 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 			]);
 			expect(claims.filter((history) => history !== null)).toEqual([[first, last]]);
 			expect(await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo())).toEqual([]);
+			// issue #1493 — the dashboard reads the claimed report, with the last task kept.
+			expect((await readEpisodeRepairs([episode.id])).get(episode.id)).toMatchObject({
+				repairTaskId: '902',
+				repairAttempts: 2,
+				repairExhaustedReportedAt: expect.any(Date),
+			});
 		});
 	});
 });

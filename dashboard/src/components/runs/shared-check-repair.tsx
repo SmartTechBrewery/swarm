@@ -26,6 +26,12 @@ const REPAIR_STATE_COPY: Record<
 		explanation:
 			"SWARM's base-branch repair has merged; the affected pull requests resume on the updated base branch.",
 	},
+	exhausted: {
+		badge: 'Repair exhausted',
+		tone: 'negative',
+		explanation:
+			'SWARM ran out of repair attempts and stopped repairing; the base branch needs a person to fix this check.',
+	},
 };
 
 const LINK_CLASS =

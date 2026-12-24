@@ -1436,6 +1436,9 @@ describe('runsRouter', () => {
 						{
 							repairWorkItemId: 'card-1',
 							repairTaskId: '1500',
+							repairAttempts: 1,
+							repairMergedAt: null,
+							repairExhaustedReportedAt: null,
 							runs: [
 								{
 									phase: 'review',
@@ -2164,6 +2167,9 @@ describe('runsRouter', () => {
 							{
 								repairWorkItemId: 'card-1',
 								repairTaskId: '1500',
+								repairAttempts: 1,
+								repairMergedAt: null,
+								repairExhaustedReportedAt: null,
 								runs: [
 									{
 										phase: 'implementation',
@@ -2185,6 +2191,34 @@ describe('runsRouter', () => {
 					workItemUrl: 'https://github.com/acme/widgets/issues/1500',
 					prUrl: 'https://github.com/acme/widgets/pull/1501',
 				});
+			});
+
+			it("reads exhausted once the episode's repair attempts ran out", async () => {
+				vi.mocked(getRunByIdFromDb).mockResolvedValue(
+					makeRun({
+						status: 'failed',
+						failureDiagnosis: { ...REPORT_DIAGNOSIS, episodeId: 'episode-1' },
+					}),
+				);
+				vi.mocked(readEpisodeRepairs).mockResolvedValue(
+					new Map([
+						[
+							'episode-1',
+							{
+								repairWorkItemId: 'card-2',
+								repairTaskId: '1502',
+								repairAttempts: 2,
+								repairMergedAt: null,
+								repairExhaustedReportedAt: new Date('2026-12-24T08:00:00Z'),
+								runs: [],
+							},
+						],
+					]),
+				);
+
+				const result = await caller.getById({ id: 'run-1' });
+
+				expect(result.sharedCheckRepair).toEqual({ state: 'exhausted' });
 			});
 
 			it('reads nothing for a report written before it named its episode', async () => {

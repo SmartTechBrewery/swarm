@@ -92,7 +92,7 @@ export type FailureDiagnosis = z.infer<typeof failureDiagnosisSchema>;
  * server from the episode row and the repair task's runs, never from the board.
  */
 export const sharedCheckRepairSchema = z.object({
-	state: z.enum(['none', 'in-progress', 'merged']),
+	state: z.enum(['none', 'in-progress', 'merged', 'exhausted']),
 	workItemUrl: z.string().optional(),
 	prUrl: z.string().optional(),
 });

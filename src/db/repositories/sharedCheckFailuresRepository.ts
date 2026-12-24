@@ -532,7 +532,7 @@ export async function listStandingRepairEpisodes(
 }
 
 /**
- * Each of `episodeIds`' recorded repair (issue #1489) with the runs of its repair
+ * Each of `episodeIds`' recorded repair (issues #1489, #1490) with the runs of its repair
  * task in the episode's own project and repository, newest first — what the
  * dashboard's repair state is derived from (issue #1493,
  * `sharedCheckRepairOf`). Two reads however many episodes; an unknown episode is
@@ -552,6 +552,9 @@ export async function readEpisodeRepairs(
 			repository: sharedCheckFailureEpisodes.repository,
 			repairWorkItemId: sharedCheckFailureEpisodes.repairWorkItemId,
 			repairTaskId: sharedCheckFailureEpisodes.repairTaskId,
+			repairAttempts: sharedCheckFailureEpisodes.repairAttempts,
+			repairMergedAt: sharedCheckFailureEpisodes.repairMergedAt,
+			repairExhaustedReportedAt: sharedCheckFailureEpisodes.repairExhaustedReportedAt,
 		})
 		.from(sharedCheckFailureEpisodes)
 		.where(inArray(sharedCheckFailureEpisodes.id, ids));
@@ -585,6 +588,9 @@ export async function readEpisodeRepairs(
 			{
 				repairWorkItemId: episode.repairWorkItemId,
 				repairTaskId: episode.repairTaskId,
+				repairAttempts: episode.repairAttempts,
+				repairMergedAt: episode.repairMergedAt,
+				repairExhaustedReportedAt: episode.repairExhaustedReportedAt,
 				runs: taskRuns.flatMap(({ projectId, repository, taskId, ...run }) =>
 					episode.repairTaskId &&
 					projectId === episode.projectId &&
