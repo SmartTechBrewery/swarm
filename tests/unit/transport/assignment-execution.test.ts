@@ -1575,7 +1575,9 @@ describe('runAssignmentDbFree', () => {
 				}),
 			),
 		).toEqual({ kind: 'delivery' });
-		expect(classifyDeferrable(new AgentRunError('agent failed', { kind: 'auth' }))).toBeUndefined();
+		expect(
+			classifyDeferrable(new AgentRunError('agent failed', { kind: 'error' })),
+		).toBeUndefined();
 	});
 
 	// Issue #1421: a reset routed back to the worker that preserved the run found the
@@ -1697,13 +1699,12 @@ describe('runAssignmentDbFree', () => {
 		expect(sink.sent.at(-1)).toMatchObject({ status: 'failed', error: 'boom' });
 	});
 
-	it('settles terminally failed for an auth failure, carrying its actionable message', async () => {
-		// Issue #343: `auth` is deliberately not deferrable, so it must settle `failed`
-		// rather than `deferred` — a `deferred` frame carrying an unrecognised kind is
-		// re-read as a rate-limit by the control plane (`@/router/dispatcher.js`),
-		// which would retry a run only a human re-`/login` can unblock. The suffixed
-		// message rides along in `error`, so the dashboard headline is the same
-		// actionable one the in-process path produces.
+	it('defers an auth failure, carrying its actionable message', async () => {
+		// Issue #1502: a logged-out CLI no longer fails the run. The frame defers with the
+		// structural `failureKind: 'auth'` — which the control plane records the logged-out
+		// (worker, CLI) pair from (issue #1500) and rebuilds as a known kind, never its
+		// rate-limit fallback — and the suffixed message rides along as the `reason`, so a
+		// run whose retry budget runs out still fails with the actionable headline.
 		const sink = recordingSink();
 		const runPhase = vi.fn(async () => {
 			throw new AgentRunError(
@@ -1715,12 +1716,15 @@ describe('runAssignmentDbFree', () => {
 		await runAssignmentDbFree(ciAssignment(), sink, { ...RUN_OPTIONS, deps: depsWith(runPhase) });
 
 		expect(sink.sent.at(-1)).toMatchObject({
-			status: 'failed',
-			error: 'Review agent (claude) exited with code 1 (authentication failed)',
-			// Issue #1500: the structural signal the control plane records the
-			// logged-out (worker, CLI) pair from — never the message text.
+			status: 'deferred',
+			reason: 'Review agent (claude) exited with code 1 (authentication failed)',
 			failureKind: 'auth',
+			retryDelayMs: 5 * 60 * 1000,
+			// Nothing of the attempt itself is resumable: the control plane carries the
+			// continuation it was making from its own payload instead.
+			resumable: false,
 		});
+		expect(sink.sent.at(-1)?.checkpoint).toBeUndefined();
 		expect(sink.sent.at(-1)?.cancelled).toBeUndefined();
 	});
 
@@ -2015,8 +2019,8 @@ describe('runAssignmentDbFree', () => {
 		it('carries it on a terminal failed frame', () => {
 			const frame = deferrableOrFailedResult(
 				new AgentRunError(
-					'Review agent (claude) exited with code 1 (authentication failed)',
-					{ kind: 'auth' },
+					'Review agent (claude) exited with code 1',
+					{ kind: 'error' },
 					agentResult({ exitCode: 1, durationMs: 900 }),
 				),
 				ASSIGNMENT(),

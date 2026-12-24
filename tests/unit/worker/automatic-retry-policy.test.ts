@@ -18,16 +18,26 @@ describe('automatic retry policy registry', () => {
 		});
 	});
 
+	// Issue #1502: a logged-out CLI retries on a short timer, because the real wait for
+	// the login happens in the dispatch gate (`cli-logged-out`), token-free and unbounded.
+	it('retries a logged-out agent CLI after 5 minutes, at most three times', () => {
+		expect(automaticRetryPolicyFor('auth')).toEqual({
+			delayMs: 5 * 60 * 1000,
+			maxAttempts: 3,
+			waitReason: 'cli-login-retry',
+			label: 'agent CLI not logged in',
+		});
+	});
+
 	it('has no policy for a failure type outside the registry', () => {
 		expect(automaticRetryPolicyFor('error')).toBeUndefined();
-		expect(automaticRetryPolicyFor('auth')).toBeUndefined();
 		expect(automaticRetryPolicyFor('rate-limit')).toBeUndefined();
 		expect(automaticRetryPolicyFor('delivery')).toBeUndefined();
 		expect(automaticRetryPolicyFor(undefined)).toBeUndefined();
 	});
 
-	it('starts with exactly one entry', () => {
-		expect(Object.keys(AUTOMATIC_RETRY_POLICIES)).toEqual(['transport-lost']);
+	it('lists exactly the admitted failure types', () => {
+		expect(Object.keys(AUTOMATIC_RETRY_POLICIES)).toEqual(['transport-lost', 'auth']);
 	});
 });
 

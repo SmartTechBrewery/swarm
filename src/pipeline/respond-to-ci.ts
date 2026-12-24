@@ -372,6 +372,7 @@ export async function runRespondToCiPhase(
 				handle.path,
 				'respond-to-ci',
 				resumed,
+				checkpoint !== undefined,
 			);
 			throw error;
 		}

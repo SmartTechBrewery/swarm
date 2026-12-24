@@ -77,6 +77,25 @@ export function shouldPreserveForResume(error: AgentRunError): boolean {
 }
 
 /**
+ * Whether a failed run's worktree must be kept because a **logged-out agent CLI**
+ * stopped an attempt that was continuing preserved work (issue #1502). An `auth`
+ * failure is retried automatically now, and the retry carries the continuation this
+ * attempt was making (`carriedContinuationFor`, `../worker/consumer.ts`) — a resumed
+ * session or a Tier 2 checkpoint continuation, most often of a run that timed out.
+ * The CLI did no work worth judging, so neither tier's own predicate applies to it;
+ * discarding the checkout here is what would make that carried retry find nothing to
+ * adopt and surface as a blocked recovery instead of continuing.
+ *
+ * `continuing` is whether this attempt adopted preserved work: it re-entered a
+ * session, or it was seeded from a checkpoint. A fresh attempt keeps nothing — its
+ * retry starts over, on whichever eligible machine the gate picks — so its checkout is
+ * cleaned up as before.
+ */
+export function shouldPreserveForLoginRetry(error: AgentRunError, continuing: boolean): boolean {
+	return error.failure.kind === 'auth' && continuing;
+}
+
+/**
  * Whether Tier 2 may take over from Tier 1 for this failure
  * (`docs/CHECKPOINTS.md`). Two things must hold, and the first is Tier 1's
  * absolute priority:
@@ -131,22 +150,27 @@ export function shouldPreserveForCheckpoint(
  * The whole preservation decision an *implementer* phase's failure path makes:
  * keep the checkout when either tier can continue from it. Tier 1 is asked first
  * and is untouched, so the OR only *adds* the sessionless Tier 2 case — no run
- * that resumes today stops doing so.
+ * that resumes today stops doing so — and the continuation a logged-out CLI
+ * interrupted ({@link shouldPreserveForLoginRetry}, issue #1502).
  *
  * `resumed` is whether this attempt re-entered an agent session (the flag
  * {@link acquireResumableWorktree} returns), which is what makes a still-present
- * session id stop counting as evidence Tier 1 works. Planning and Review keep
- * calling {@link shouldPreserveForResume} directly: neither writes a checkpoint.
+ * session id stop counting as evidence Tier 1 works. `checkpointContinuation` is
+ * whether it was seeded from a Tier 2 checkpoint (the `checkpoint` that call
+ * returns). Planning and Review keep calling {@link shouldPreserveForResume}
+ * directly: neither writes a checkpoint.
  */
 export function shouldPreserveFailedCheckout(
 	error: AgentRunError,
 	worktreePath: string,
 	phase: TriggerPhase,
 	resumed: boolean,
+	checkpointContinuation: boolean,
 ): boolean {
 	return (
 		shouldPreserveForResume(error) ||
-		shouldPreserveForCheckpoint(error, worktreePath, phase, resumed)
+		shouldPreserveForCheckpoint(error, worktreePath, phase, resumed) ||
+		shouldPreserveForLoginRetry(error, resumed || checkpointContinuation)
 	);
 }
 

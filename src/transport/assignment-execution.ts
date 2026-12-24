@@ -257,15 +257,14 @@ export type DeferrableAssignmentFailure =
  * worker includes a control-plane delivery call the provider behind it failed
  * (`postDelivery`, `./delivery-client.ts`).
  *
- * An `auth` failure is deliberately absent (issue #343): the remote CLI is logged
- * out, so it settles terminal-`failed` carrying the already-suffixed
- * `(authentication failed)` message — the same actionable headline the in-process
- * path produces. That also keeps it out of the `deferred` frame, whose
- * unrecognised-kind fallback on the control plane re-reads a kind it doesn't model
- * as a `rate-limit` retry (`../router/dispatcher.ts`). Since issue #1500 that
- * terminal frame also carries `failureKind: 'auth'`, so the control plane records
- * the logged-out `(worker, CLI)` pair from a structural signal rather than from the
- * message text ({@link deferrableOrFailedResult}).
+ * An `auth` failure — the agent CLI itself reported it is not logged in — defers too
+ * since issue #1502, as `failureKind: 'auth'`. The control plane records the
+ * logged-out `(worker, CLI)` pair from that structural signal (issue #1500,
+ * `recordReportedCliLoggedOut` in `../router/dispatcher.ts`, which reads any status),
+ * rebuilds `AgentRunError{kind:'auth'}` — a known kind, so never its `rate-limit`
+ * fallback — and retries it on the automatic-retry budget, through the dispatch gate
+ * that waits for the login. Once that budget is spent it settles terminally with the
+ * already-suffixed `(authentication failed)` message the frame's `reason` carries.
  */
 export function classifyDeferrable(err: unknown): DeferrableAssignmentFailure | undefined {
 	if (err instanceof DependencyBlockedError) return { kind: 'dependency', blockers: err.blockers };
@@ -284,7 +283,13 @@ export function classifyDeferrable(err: unknown): DeferrableAssignmentFailure | 
 	if (err instanceof OwnRunLeaseHeldError) return { kind: 'worktree-exists' };
 	if (err instanceof AgentRunError) {
 		const kind = err.failure.kind;
-		if (kind === 'rate-limit' || kind === 'capacity' || kind === 'aborted' || kind === 'stalled') {
+		if (
+			kind === 'rate-limit' ||
+			kind === 'capacity' ||
+			kind === 'aborted' ||
+			kind === 'stalled' ||
+			kind === 'auth'
+		) {
 			return err.failure;
 		}
 		// A CLI that ended its own turn (issue #1000) exits 0 by construction, so the
@@ -678,22 +683,7 @@ export function deferrableOrFailedResult(
 		// machine able to continue it. Absent for every other terminal failure, which
 		// keeps its plain-error settle verbatim.
 		blockedReason: err instanceof BlockedRecoveryError ? err.reason : undefined,
-		failureKind: terminalFailureKind(err),
 	};
-}
-
-/**
- * The `failureKind` a terminal `failed` frame reports: `auth` when the agent CLI
- * itself reported it is logged out (issue #1500), otherwise none. Only the
- * structural `AgentRunError{kind:'auth'}` counts — `classifyAgentFailure` is its one
- * producer and reads an agent CLI's own result alone — so an SCM or PM token
- * failure, whatever its message says, never marks the CLI logged out. The control
- * plane reads it only to record that `(worker, CLI)` pair
- * (`recordReportedCliLoggedOut`, `../router/dispatcher.ts`); a non-cancelled
- * `failed` frame still settles terminally whatever its `failureKind`.
- */
-function terminalFailureKind(err: unknown): 'auth' | undefined {
-	return err instanceof AgentRunError && err.failure.kind === 'auth' ? 'auth' : undefined;
 }
 
 /**

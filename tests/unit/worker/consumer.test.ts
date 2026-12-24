@@ -4161,6 +4161,132 @@ describe('processJob', () => {
 				);
 			});
 
+			// Issue #1502, end to end: a logged-out CLI stops a checkpoint continuation on
+			// worker A. The retry carries that continuation, so it stays pinned to A and
+			// waits there under `cli-logged-out` — token-free, past any re-check budget —
+			// rather than starting over on the free worker B. Once A's login is released
+			// (issue #1501: the record is gone, so A is no longer reported logged out) the
+			// retry runs on A and continues from the checkpoint. If A's checkout is gone by
+			// then, the recovery gate's refusal is what the run records, never a restart.
+			describe('a continuation a logged-out CLI stopped (issue #1502)', () => {
+				const AUTH_ERROR = 'Planning agent (claude) exited with code 1 (authentication failed)';
+
+				async function stopOnLoggedOutCli(): Promise<SwarmJob> {
+					getRunByIdFromDb.mockResolvedValue({
+						workerId: 'w-a',
+						recovery: { preservedWorkerId: 'w-a' },
+					});
+					listProjectDispatchCandidates.mockResolvedValue([candidate('w-b'), candidate('w-a')]);
+					phaseImpl = async () => {
+						throw new AgentRunError(AUTH_ERROR, { kind: 'auth' }, agentResult({ exitCode: 1 }));
+					};
+					const stopped = await processJob(
+						continuation(),
+						registryReturning(planningTrigger()),
+						undefined,
+						executionIdentity('w-a'),
+					);
+					expect(stopped).toMatchObject({
+						status: 'phase-deferred',
+						failureKind: 'auth',
+						carriedContinuation: 'checkpoint',
+					});
+					expect(claimWorkerForDispatch).toHaveBeenCalledWith(
+						expect.objectContaining({ selectedWorkerId: 'w-a' }),
+					);
+					expect(recordRunPreservedWorker).toHaveBeenCalledWith('run-1');
+					const [, input] = scheduleDispatchRetry.mock.calls.at(-1) as [
+						string,
+						{ waitReason: string; jobPayload: SwarmJob },
+					];
+					expect(input.waitReason).toBe('cli-login-retry');
+					expect(addComment).not.toHaveBeenCalled();
+					return input.jobPayload;
+				}
+
+				it('waits on the logged-out machine, then resumes there from the checkpoint once it is released', async () => {
+					const retry = await stopOnLoggedOutCli();
+					expect(retry).toMatchObject({ recoveryMode: 'checkpoint', automaticRetryAttempt: 1 });
+
+					// The retry is due: A is still logged out, B is free. Pinned, so it waits for
+					// A's login — and keeps waiting however many re-checks that takes.
+					phaseCalls.length = 0;
+					scheduleDispatchRetry.mockClear();
+					claimWorkerForDispatch.mockClear();
+					listProjectDispatchCandidates.mockResolvedValue([
+						candidate('w-b'),
+						candidate('w-a', { loggedOutClis: new Set(['claude']) }),
+					]);
+					const waiting = await processJob(
+						{ ...retry, workerEligibilityRecheckAttempt: 1_000_000 },
+						registryReturning(planningTrigger()),
+					);
+					expect(waiting).toMatchObject({
+						status: 'phase-deferred',
+						workerEligibilityRecheck: true,
+					});
+					expect(phaseCalls).toEqual([]);
+					expect(claimWorkerForDispatch).not.toHaveBeenCalled();
+					const [, wait] = scheduleDispatchRetry.mock.calls[0] as [
+						string,
+						{ waitReason: string; lastError: string; jobPayload: SwarmJob },
+					];
+					expect(wait.waitReason).toBe('worker-cli-logged-out');
+					expect(wait.lastError).toContain("worker 'worker-w-a' (claude)");
+					// The wait is the same attempt still waiting: the continuation is intact.
+					expect(wait.jobPayload).toMatchObject({ recoveryMode: 'checkpoint' });
+					expect(addComment).not.toHaveBeenCalled();
+
+					// A's login is released: the retry selects A and continues the checkpoint.
+					phaseImpl = async () => ({ agent: agentResult() });
+					listProjectDispatchCandidates.mockResolvedValue([candidate('w-b'), candidate('w-a')]);
+					const ran = await processJob(
+						wait.jobPayload,
+						registryReturning(planningTrigger()),
+						undefined,
+						executionIdentity('w-a'),
+					);
+					expect(ran.status).toBe('phase-succeeded');
+					expect(claimWorkerForDispatch).toHaveBeenCalledWith(
+						expect.objectContaining({ selectedWorkerId: 'w-a' }),
+					);
+					expect(phaseCalls).toHaveLength(1);
+					expect(phaseCalls[0]?.context.job).toMatchObject({ recoveryMode: 'checkpoint' });
+				});
+
+				it("records the recovery gate's refusal when A's preserved checkout is gone", async () => {
+					const retry = await stopOnLoggedOutCli();
+
+					completeRun.mockClear();
+					scheduleDispatchRetry.mockClear();
+					phaseImpl = async () => {
+						throw new BlockedRecoveryError(
+							'missing-validation',
+							"Cannot continue task '10' from a checkpoint — worktree checkout does not exist on this worker.",
+						);
+					};
+					const blocked = await processJob(
+						retry,
+						registryReturning(planningTrigger()),
+						undefined,
+						executionIdentity('w-a'),
+					);
+
+					expect(blocked).toMatchObject({
+						status: 'phase-failed',
+						error: expect.stringContaining('worktree checkout does not exist'),
+					});
+					expect(scheduleDispatchRetry).not.toHaveBeenCalled();
+					expect(completeRun).toHaveBeenCalledWith(
+						'run-1',
+						expect.objectContaining({
+							status: 'failed',
+							recovery: { state: 'blocked', blockedReason: 'missing-validation' },
+						}),
+					);
+				});
+			});
+
 			// Issue #1197: a "Retry now" that reuses the task branch an earlier attempt
 			// provisioned is a continuation too — the branch may exist only on the machine
 			// that cut it, and any other worker fails on `invalid reference`.
@@ -5315,10 +5441,10 @@ describe('processJob', () => {
 		expect(outcome.status).toBe('phase-failed');
 	});
 
-	it('fails an auth failure terminally, without probing the control plane’s own CLIs', async () => {
-		// Issue #343: an unauthenticated CLI must not be re-enqueued (a retry cannot
-		// succeed until a human re-`/login`s). `attempt` is 0 on this job, so
-		// `phase-failed` proves terminality, not an exhausted budget.
+	it('defers an auth failure, without probing the control plane’s own CLIs', async () => {
+		// Issue #1502: a logged-out CLI no longer fails the run — it is retried on its own
+		// automatic budget, through the dispatch gate that waits for the login. Issue
+		// #343's headline stays for the terminal case (below).
 		phaseImpl = async () => {
 			throw new AgentRunError('Review agent (claude) exited with code 1 (authentication failed)', {
 				kind: 'auth',
@@ -5328,11 +5454,11 @@ describe('processJob', () => {
 		const outcome = await processJob(createMockScmWebhookJob(), registryReturning(REVIEW_TRIGGER));
 
 		expect(outcome).toMatchObject({
-			status: 'phase-failed',
+			status: 'phase-deferred',
 			phase: 'review',
 			taskId: '17',
-			error: 'Review agent (claude) exited with code 1 (authentication failed)',
-			failureDiagnosis: { kind: 'launch-or-authentication' },
+			failureKind: 'auth',
+			automaticRetry: true,
 		});
 		// The CLI that failed to authenticate is the *worker's* (issue #553); probing
 		// this host's PATH would record a bogus status for a login it knows nothing
@@ -6052,6 +6178,138 @@ describe('processJob', () => {
 				failureKind: 'delivery',
 				resumeDelivery: true,
 			});
+		});
+	});
+
+	// Issue #1502. A run whose agent CLI reported it is not logged in used to be terminal
+	// (issue #343). It now defers on its own small budget; its retry waits for the login
+	// in the dispatch gate rather than on this timer, and carries any continuation the
+	// stopped attempt was making, so the preserved work survives the outage.
+	describe('a run whose agent CLI is logged out', () => {
+		const FIVE_MINUTES_MS = 5 * 60 * 1000;
+		const AUTH_ERROR = 'Review agent (claude) exited with code 1 (authentication failed)';
+		const loggedOut = () => {
+			phaseImpl = async () => {
+				throw new AgentRunError(AUTH_ERROR, { kind: 'auth' }, agentResult({ exitCode: 1 }));
+			};
+		};
+		const scheduled = () =>
+			scheduleDispatchRetry.mock.calls.at(-1) as [
+				string,
+				{ waitReason: string; attempt: number; availableAt: Date; jobPayload: SwarmJob },
+			];
+
+		it('defers for an automatic retry in 5 minutes on its own budget, and posts no failure', async () => {
+			loggedOut();
+			scheduleDispatchRetry.mockClear();
+			commentOnPullRequest.mockClear();
+			failDispatch.mockClear();
+			const before = Date.now();
+
+			const outcome = await processJob(
+				createMockScmWebhookJob({ rateLimitRetryAttempt: 6 }),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			expect(outcome).toMatchObject({
+				status: 'phase-deferred',
+				retryDelayMs: FIVE_MINUTES_MS,
+				attempt: 0,
+				resumable: false,
+				failureKind: 'auth',
+				automaticRetry: true,
+				// A fresh attempt continued nothing, so its retry routes freely.
+				carriedContinuation: undefined,
+			});
+			const [, input] = scheduled();
+			expect(input.waitReason).toBe('cli-login-retry');
+			expect(input.attempt).toBe(1);
+			expect(input.availableAt.getTime()).toBeGreaterThanOrEqual(before + FIVE_MINUTES_MS);
+			// Its own counter: the spent rate-limit budget neither blocks nor is charged.
+			expect(input.jobPayload.automaticRetryAttempt).toBe(1);
+			expect(input.jobPayload.rateLimitRetryAttempt).toBe(6);
+			expect(input.jobPayload.recoveryMode).toBeUndefined();
+			expect(input.jobPayload.resumeSession).toBeUndefined();
+			expect(recordRunPreservedWorker).not.toHaveBeenCalled();
+			// No per-card failure while the deferral is in progress: the control plane's
+			// once-per-outage warning (issue #1500) is the notice.
+			expect(failDispatch).not.toHaveBeenCalled();
+			expect(commentOnPullRequest).not.toHaveBeenCalled();
+		});
+
+		it('carries a checkpoint continuation, keeps the row checkpointed and re-records the pin', async () => {
+			loggedOut();
+			scheduleDispatchRetry.mockClear();
+
+			const outcome = await processJob(
+				createMockScmWebhookJob({ runId: 'run-1', recoveryMode: 'checkpoint' }),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			expect(outcome).toMatchObject({
+				status: 'phase-deferred',
+				failureKind: 'auth',
+				carriedContinuation: 'checkpoint',
+			});
+			const [, input] = scheduled();
+			expect(input.waitReason).toBe('cli-login-retry');
+			expect(input.jobPayload).toMatchObject({
+				recoveryMode: 'checkpoint',
+				automaticRetryAttempt: 1,
+			});
+			// Pinned without the lost-transport bound: the gate's wait for the login is
+			// the unbounded one.
+			expect(input.jobPayload.preservedWorkerLostTransportAt).toBeUndefined();
+			const settle = completeRun.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+			expect(settle).toMatchObject({ status: 'checkpointed', agentSessionId: null });
+			// The carried retry spends no Tier 2 continuation and keeps the row's checkpoint.
+			expect(settle.checkpoint).toBeUndefined();
+			expect(settle.continuationCount).toBeUndefined();
+			expect(recordRunPreservedWorker).toHaveBeenCalledWith('run-1');
+		});
+
+		it('carries a session continuation and leaves the row its session id', async () => {
+			const SESSION = '92340ec7-709e-4ffa-9297-3899caca4830';
+			loggedOut();
+			scheduleDispatchRetry.mockClear();
+
+			await processJob(
+				createMockScmWebhookJob({ runId: 'run-1', resumeSession: true, agentSessionId: SESSION }),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			const [, input] = scheduled();
+			expect(input.jobPayload).toMatchObject({ resumeSession: true, agentSessionId: SESSION });
+			const settle = completeRun.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+			expect(settle.status).toBe('deferred');
+			expect(settle.agentSessionId).toBeUndefined();
+			expect(recordRunPreservedWorker).toHaveBeenCalledWith('run-1');
+		});
+
+		it('fails with the authentication headline once its budget is spent, keeping the pin', async () => {
+			loggedOut();
+			failDispatch.mockClear();
+			scheduleDispatchRetry.mockClear();
+
+			const outcome = await processJob(
+				createMockScmWebhookJob({
+					runId: 'run-1',
+					recoveryMode: 'checkpoint',
+					automaticRetryAttempt: 3,
+				}),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			expect(outcome).toMatchObject({
+				status: 'phase-failed',
+				error: AUTH_ERROR,
+				failureDiagnosis: { kind: 'launch-or-authentication' },
+				// Still a continuation of preserved work, so "Retry now" continues it there.
+				carriedContinuation: 'checkpoint',
+			});
+			expect(scheduleDispatchRetry).not.toHaveBeenCalled();
+			expect(failDispatch).toHaveBeenCalledWith('dispatch-1', expect.stringContaining(AUTH_ERROR));
+			expect(recordRunPreservedWorker).toHaveBeenCalledWith('run-1');
 		});
 	});
 
@@ -10848,15 +11106,24 @@ describe('processJob', () => {
 			expect(scheduleDispatchRetry).not.toHaveBeenCalled();
 		});
 
-		it('does not retry a failure the operator must act on, even with a checkpoint', async () => {
+		// Issue #1502: a logged-out CLI whose own automatic budget is spent already waited
+		// for the login and failed it again — the operator's to act on, not one more try.
+		it('does not retry a logged-out CLI past its own budget, even with a checkpoint', async () => {
 			timedOutAtContinuationBudget({ kind: 'auth' });
 
 			const outcome = await processJob(
-				createMockScmWebhookJob({ runId: 'run-1', recoveryMode: 'checkpoint' }),
+				createMockScmWebhookJob({
+					runId: 'run-1',
+					recoveryMode: 'checkpoint',
+					automaticRetryAttempt: 3,
+				}),
 				registryReturning(RESPOND_TO_CI_TRIGGER),
 			);
 
 			expect(outcome.status).toBe('phase-failed');
+			expect(outcome).not.toMatchObject({
+				error: expect.stringContaining('retried automatically'),
+			});
 			expect(scheduleDispatchRetry).not.toHaveBeenCalled();
 		});
 
@@ -11159,37 +11426,112 @@ describe('processJob', () => {
 			expect(revokeRunBoundAgentTokens).toHaveBeenCalledWith('run-1');
 		});
 
+		// Issue #1502: the situation gets one attempt, and a logged-out CLI must not use it
+		// up. The retry is this same dispatch — under the same dedup claim, never settled
+		// failed — re-checked at its next claim against the failed run it resolves, and
+		// never pinned: the attempt keeps nothing to resume. The retry budget bounds it.
+		it('retries an attempt whose CLI is logged out within the same dispatch, unpinned', async () => {
+			phaseImpl = async () => {
+				throw new AgentRunError(
+					'Resolve problem agent (claude) exited with code 1 (authentication failed)',
+					{ kind: 'auth' },
+					agentResult({ exitCode: 1, sessionId: 'sess-resolve' }),
+				);
+			};
+			failDispatch.mockClear();
+
+			const outcome = await processJob({ ...RESOLVE_JOB, runId: 'run-1' }, registryReturning(null));
+
+			expect(outcome).toMatchObject({
+				status: 'phase-deferred',
+				phase: 'resolve-problem',
+				failureKind: 'auth',
+				automaticRetry: true,
+				resumable: false,
+			});
+			expect(failDispatch).not.toHaveBeenCalled();
+			expect(recordRunPreservedWorker).not.toHaveBeenCalled();
+			const [dispatchId, input] = scheduleDispatchRetry.mock.calls[0] as [
+				string,
+				{ waitReason: string; jobPayload: Record<string, unknown> },
+			];
+			expect(dispatchId).toBe('dispatch-1');
+			expect(input.waitReason).toBe('cli-login-retry');
+			expect(input.jobPayload).toMatchObject({
+				type: 'resolve-problem',
+				failedRunId: FAILED_RUN_ID,
+				runId: 'run-1',
+				automaticRetryAttempt: 1,
+			});
+			expect(revokeRunBoundAgentTokens).toHaveBeenCalledWith('run-1');
+		});
+
 		// Issue #1419: both owner-privilege refusals record their own wait reason, so the
 		// Queue says the run waits for an administrator's worker.
+		const workerOwnedBy = (
+			id: string,
+			ownerPrivilege: WorkerDispatchCandidate['ownerPrivilege'],
+			activeRuns = 0,
+			loggedOutClis: Set<AgentCli> = new Set(),
+		) =>
+			({
+				worker: {
+					id,
+					ownerUserId: `owner-${id}`,
+					displayName: `worker-${id}`,
+					capabilities: ['claude'],
+					supportedPhases: [...DEFAULT_WORKER_SUPPORTED_PHASES],
+					repositories: [],
+					drainingSince: null,
+				},
+				enrollment: {
+					status: 'active',
+					sharingConsent: true,
+					allowedClis: ['claude'],
+					allowedPhases: [...DEFAULT_ENROLLMENT_ALLOWED_PHASES],
+					concurrencyAllocation: 1,
+					lastDispatchedAt: null,
+				},
+				availability: { connected: true, activeRuns },
+				rateLimitedClis: new Map(),
+				loggedOutClis,
+				ownerPrivilege,
+			}) as unknown as WorkerDispatchCandidate;
+
+		// Issue #1502, step 3 of the outage: while worker A's CLI is logged out, a Resolve
+		// problem attempt for an unrelated failed run skips A and runs on B — or, with no
+		// other machine, waits for A's login without spending its one attempt.
+		it('skips a machine whose CLI is logged out, or waits for its login', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				workerOwnedBy('w-a', 'projectAdmin', 0, new Set(['claude'])),
+				workerOwnedBy('w-b', 'projectAdmin'),
+			]);
+			const ran = await processJob(
+				{ ...RESOLVE_JOB, runId: 'run-1' },
+				registryReturning(null),
+				undefined,
+				{ workerId: 'w-b', sessionId: 'session-w-b', fencingToken: 7, heartbeatTtlMs: 60_000 },
+			);
+			expect(ran).toMatchObject({ status: 'phase-succeeded', phase: 'resolve-problem' });
+			expect(claimWorkerForDispatch).toHaveBeenCalledWith(
+				expect.objectContaining({ selectedWorkerId: 'w-b' }),
+			);
+
+			phaseCalls.length = 0;
+			scheduleDispatchRetry.mockClear();
+			failDispatch.mockClear();
+			listProjectDispatchCandidates.mockResolvedValue([
+				workerOwnedBy('w-a', 'projectAdmin', 0, new Set(['claude'])),
+			]);
+			const waiting = await processJob(RESOLVE_JOB, registryReturning(null));
+			expect(waiting).toMatchObject({ status: 'phase-deferred', workerEligibilityRecheck: true });
+			expect(phaseCalls).toEqual([]);
+			expect(failDispatch).not.toHaveBeenCalled();
+			const [, input] = scheduleDispatchRetry.mock.calls[0] as [string, Record<string, unknown>];
+			expect(input.waitReason).toBe('worker-cli-logged-out');
+		});
+
 		it('records an owner-privilege refusal as an admin-worker wait', async () => {
-			const workerOwnedBy = (
-				id: string,
-				ownerPrivilege: WorkerDispatchCandidate['ownerPrivilege'],
-				activeRuns = 0,
-			) =>
-				({
-					worker: {
-						id,
-						ownerUserId: `owner-${id}`,
-						displayName: `worker-${id}`,
-						capabilities: ['claude'],
-						supportedPhases: [...DEFAULT_WORKER_SUPPORTED_PHASES],
-						repositories: [],
-						drainingSince: null,
-					},
-					enrollment: {
-						status: 'active',
-						sharingConsent: true,
-						allowedClis: ['claude'],
-						allowedPhases: [...DEFAULT_ENROLLMENT_ALLOWED_PHASES],
-						concurrencyAllocation: 1,
-						lastDispatchedAt: null,
-					},
-					availability: { connected: true, activeRuns },
-					rateLimitedClis: new Map(),
-					loggedOutClis: new Set(),
-					ownerPrivilege,
-				}) as unknown as WorkerDispatchCandidate;
 			async function waitReasonFor(candidates: WorkerDispatchCandidate[]) {
 				scheduleDispatchRetry.mockClear();
 				listProjectDispatchCandidates.mockResolvedValue(candidates);

@@ -43,6 +43,7 @@ import {
 	sessionRunArgs,
 	shouldPreserveFailedCheckout,
 	shouldPreserveForCheckpoint,
+	shouldPreserveForLoginRetry,
 	shouldPreserveForResume,
 } from '@/pipeline/resume.js';
 import type { RecoveryMode } from '@/queue/jobs.js';
@@ -291,16 +292,70 @@ describe('checkpointFallbackApplies / shouldPreserveForCheckpoint (issue #503)',
 				'/nonexistent',
 				'implementation',
 				false,
+				false,
 			),
 		).toBe(true);
 		// Tier 2's — no session, but a checkpoint.
-		expect(shouldPreserveFailedCheckout(stopped('timeout'), path, 'implementation', false)).toBe(
-			true,
-		);
+		expect(
+			shouldPreserveFailedCheckout(stopped('timeout'), path, 'implementation', false, false),
+		).toBe(true);
 		// Neither.
 		expect(
-			shouldPreserveFailedCheckout(stopped('timeout'), '/nonexistent', 'implementation', false),
+			shouldPreserveFailedCheckout(
+				stopped('timeout'),
+				'/nonexistent',
+				'implementation',
+				false,
+				false,
+			),
 		).toBe(false);
+	});
+
+	// Issue #1502: a logged-out CLI did no work worth judging, but the continuation it
+	// interrupted — most often a timed-out Implementation's — is retried and carried,
+	// so the checkout it was continuing must survive the failure.
+	describe('a logged-out CLI', () => {
+		const loggedOut = (sessionId?: string): AgentRunError =>
+			new AgentRunError(
+				'not logged in (authentication failed)',
+				{ kind: 'auth' },
+				mockAgentResult(sessionId),
+			);
+
+		it('keeps the checkout of a checkpoint continuation it stopped', () => {
+			const path = preservedCheckout(CHECKPOINT);
+			expect(shouldPreserveFailedCheckout(loggedOut(), path, 'implementation', false, true)).toBe(
+				true,
+			);
+		});
+
+		it('keeps the checkout of a session it re-entered', () => {
+			expect(
+				shouldPreserveFailedCheckout(
+					loggedOut('session-123'),
+					'/nonexistent',
+					'implementation',
+					true,
+					false,
+				),
+			).toBe(true);
+			expect(shouldPreserveForLoginRetry(loggedOut(), true)).toBe(true);
+		});
+
+		it('cleans up a fresh attempt, whose retry starts over wherever the gate sends it', () => {
+			const path = preservedCheckout(CHECKPOINT);
+			expect(shouldPreserveFailedCheckout(loggedOut(), path, 'implementation', false, false)).toBe(
+				false,
+			);
+			expect(shouldPreserveForLoginRetry(loggedOut('session-123'), false)).toBe(false);
+		});
+
+		it('never keeps a checkout for any other failure on this rule', () => {
+			expect(shouldPreserveForLoginRetry(stopped('timeout'), true)).toBe(false);
+			expect(shouldPreserveForLoginRetry(new AgentRunError('boom', { kind: 'error' }), true)).toBe(
+				false,
+			);
+		});
 	});
 });
 

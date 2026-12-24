@@ -700,8 +700,8 @@ describe('adaptResultToPhaseRun exit metadata', () => {
 	it('rebuilds a terminal failed frame as an inert AgentRunError carrying its metadata', () => {
 		const frame = deferrableOrFailedResult(
 			new AgentRunError(
-				'Review agent (claude) exited with code 1 (authentication failed)',
-				{ kind: 'auth' },
+				'Review agent (claude) exited with code 1 (error)',
+				{ kind: 'error' },
 				{
 					cli: 'claude',
 					exitCode: 1,
@@ -719,12 +719,42 @@ describe('adaptResultToPhaseRun exit metadata', () => {
 		expect(frame.status).toBe('failed');
 
 		const err = thrownAgent(frame);
-		// `error`, not the frame's own `auth`: the worker already applied the
-		// terminal/deferrable split, and re-deriving a kind here would re-enter the
-		// shared deferral rule and retry a run the worker settled for good.
+		// Always `error`: the worker already applied the terminal/deferrable split, and
+		// re-deriving a kind here would re-enter the shared deferral rule and retry a run
+		// the worker settled for good.
 		expect(err.failure.kind).toBe('error');
-		expect(err.message).toBe('Review agent (claude) exited with code 1 (authentication failed)');
+		expect(err.message).toBe('Review agent (claude) exited with code 1 (error)');
 		expect(err.agent).toMatchObject({ exitCode: 1, timedOut: false, durationMs: 3_400 });
+	});
+
+	// Issue #1502: a logged-out CLI now defers on the worker. `auth` is a known kind, so
+	// the rebuild keeps it — never the unrecognised-kind `rate-limit` fallback — and the
+	// shared path retries it on its own automatic budget.
+	it('rebuilds an auth deferral as an auth AgentRunError, never a rate limit', () => {
+		const frame = deferrableOrFailedResult(
+			new AgentRunError(
+				'Review agent (claude) exited with code 1 (authentication failed)',
+				{ kind: 'auth' },
+				{
+					cli: 'claude',
+					exitCode: 1,
+					signal: null,
+					stdout: '',
+					stderr: '',
+					durationMs: 3_400,
+					timedOut: false,
+					aborted: false,
+					outputTruncated: false,
+				},
+			),
+			ASSIGNMENT(),
+		);
+		expect(frame).toMatchObject({ status: 'deferred', failureKind: 'auth' });
+
+		const err = thrownAgent(frame);
+		expect(err.failure).toEqual({ kind: 'auth' });
+		expect(err.message).toBe('Review agent (claude) exited with code 1 (authentication failed)');
+		expect(err.agent).toMatchObject({ exitCode: 1, durationMs: 3_400 });
 	});
 
 	it('records nothing for a terminal failure that ran no agent', () => {
@@ -871,8 +901,8 @@ describe('adaptResultToPhaseRun blocked recovery', () => {
 	it('still rebuilds a reason-less terminal failure as an inert AgentRunError', () => {
 		const frame = deferrableOrFailedResult(
 			new AgentRunError(
-				'Review agent (claude) exited with code 1 (authentication failed)',
-				{ kind: 'auth' },
+				'Review agent (claude) exited with code 1',
+				{ kind: 'error' },
 				{
 					cli: 'claude',
 					exitCode: 1,

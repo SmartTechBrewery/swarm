@@ -594,10 +594,22 @@ reset" rather than "waiting for an available worker", so it is distinguishable f
 fleet that is genuinely busy or unauthorized; nothing needs doing to either, and the
 work starts by itself once the first allowance returns.
 
-**When a machine's CLI is logged out.** A run that fails with `authentication failed`
+**When a machine's CLI is logged out.** A run stopped with `authentication failed`
 — the agent CLI itself reported it is not logged in, never an SCM or board token —
 takes *that CLI on that machine* out of rotation (issue #1500); the machine keeps
-taking work on its other CLIs, and the work goes to another eligible machine. The
+taking work on its other CLIs, and the work goes to another eligible machine. **An
+authentication failure no longer fails the card; it waits for the login** (issue
+#1502). The run shows as deferred, the Queue lists it briefly as "retrying after the
+agent CLI was logged out", and five minutes later it goes back through dispatch: to
+another machine that can run it, or — when its checkpoint or session is preserved on
+the logged-out machine — it waits for that machine and continues from where it
+stopped once the CLI is logged in again. No failure comment is posted while it waits.
+A Resolve problem attempt stopped this way is retried in the same dispatch and does
+not count as its attempt. If the preserved checkout has gone missing in the meantime,
+the run fails with the blocked-recovery reason rather than silently starting over.
+Only if the CLI fails its login on three retries in a row does the run fail with the
+`authentication failed` headline. Both the control plane and the worker need this
+build: with either one older, the run fails at once, as before. The
 control plane logs one warning per outage, naming the worker and the CLI. When no
 other machine can take the work it waits, without limit and without spending tokens:
 the **Queue** reads "waiting for a CLI login", and the run's waiting message names
@@ -2309,8 +2321,9 @@ waits in the Queue as "retrying once automatically after a failure" for 45 minut
 (`pipeline.preservedWorkRetry.delayMinutes`), then continues that work on the machine
 holding it, exactly as **Retry now** would. If that attempt also fails, the run
 settles `failed` with an error ending `— already retried automatically once, still
-failing`. Failures you have to fix yourself (a logged-out CLI, a refused recovery, a
-dispatch-gate refusal, any other error) and runs with nothing preserved go to you
+failing`. Failures you have to fix yourself (a CLI still logged out after its own
+retries, a refused recovery, a dispatch-gate refusal, any other error) and runs with
+nothing preserved go to you
 straight away, as before. **Retry now** or **Reset** during the cool-down replaces the
 pending retry rather than running beside it. `pipeline.preservedWorkRetry.enabled:
 false` turns this off for a project.

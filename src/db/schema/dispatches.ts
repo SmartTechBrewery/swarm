@@ -65,7 +65,9 @@ export const dispatches = pgTable(
 		 * #1018), `provider-unavailable` (an SCM/PM provider answered a call with a
 		 * server error — issue #1274), `transport-lost` (the attempt's worker lost its transport and did not
 		 * return, so the run is retried automatically after its failure type's delay —
-		 * issue #1075), `late-result` (that retry's lost attempt reported a late
+		 * issue #1075), `cli-login-retry` (the attempt's agent CLI reported it is not
+		 * logged in, so the run is retried automatically through the dispatch gate —
+		 * issue #1502), `late-result` (that retry's lost attempt reported a late
 		 * success, which the dispatch now settles the run with — issue #1076),
 		 * `preserved-work-retry` (the run failed terminally holding preserved work and
 		 * gets one automatic retry after a cool-down — issue #1257),

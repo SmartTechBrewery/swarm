@@ -419,9 +419,9 @@ export async function recordReportedRateLimit(
  * sets it only for the agent CLI's own `AgentRunError{kind:'auth'}`
  * (`deferrableOrFailedResult`, `../transport/assignment-execution.ts`) — and never on
  * message text, so an SCM or PM token failure whose headline says "authentication
- * failed" records nothing. Any status counts, so a future `deferred` auth frame is
- * already covered; a cancelled frame never does, because a user's stop is not
- * evidence about the login.
+ * failed" records nothing. Any status counts — since issue #1502 an auth frame is
+ * `deferred`, retried through the gate this record steers — but a cancelled frame
+ * never does, because a user's stop is not evidence about the login.
  *
  * The row's creation — a new outage, or one whose backstop had lapsed — logs the
  * one `warn` an operator sees per outage; a refresh of a live record logs at debug.

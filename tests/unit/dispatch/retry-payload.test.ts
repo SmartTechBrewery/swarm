@@ -520,11 +520,30 @@ describe('deriveRetryJobPayload', () => {
 					recoveryMode: 'checkpoint',
 					preservedWorkerLostTransportAt: '2026-01-01T00:00:00.000Z',
 				}),
-				intent,
+				{ ...intent, lostTransport: true },
 			);
 
 			expect(Date.parse(next.preservedWorkerLostTransportAt ?? '')).toBeGreaterThanOrEqual(before);
 			expect(next.recoveryMode).toBe('checkpoint');
+		});
+
+		// Issue #1502: a logged-out CLI's attempt reached its machine and ran there, so its
+		// carried retry is pinned to that machine without the lost-transport bound — the
+		// wait for the login is the gate's unbounded one — and an earlier loss's instant
+		// must not bound it either.
+		it('records no loss for a continuation carried past a logged-out CLI', () => {
+			const next = deriveRetryJobPayload(
+				createMockPmWebhookJob({
+					recoveryMode: 'checkpoint',
+					preservedWorkerLostTransportAt: '2026-01-01T00:00:00.000Z',
+				}),
+				intent,
+			);
+
+			expect(next.preservedWorkerLostTransportAt).toBeUndefined();
+			expect(next.recoveryMode).toBe('checkpoint');
+			expect(next.automaticRetryAttempt).toBe(1);
+			expect(jobContinuesPreservedCheckout(next)).toBe(true);
 		});
 
 		it("never carries a one-shot 'discard'", () => {

@@ -1069,6 +1069,7 @@ export async function runImplementationPhase(
 				handle.path,
 				'implementation',
 				resumed,
+				checkpoint !== undefined,
 			);
 			throw error;
 		}

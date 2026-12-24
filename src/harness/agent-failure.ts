@@ -17,9 +17,12 @@
  * own "resets …" hint out of the output and, best-effort, resolves it to an
  * absolute instant the worker can defer until.
  *
- * Not every recognised kind is a retry signal: `auth` (issue #343) is terminal
- * and classified purely so the run's headline says *why* — waiting cannot restore
- * a login, only a human logging the CLI in again can. It is recognised from a
+ * `auth` (issue #343) is classified so the run's headline says *why* — waiting
+ * cannot restore a login, only a human logging the CLI in again can. Since issue
+ * #1502 it no longer fails the run outright: the worker's own login is what is
+ * retried, so the run is deferred on a small budget of its own while the dispatch
+ * gate waits for that login (`../worker/automatic-retry-policy.ts`), and only a
+ * spent budget fails it with that headline. It is recognised from a
  * CLI-owned banner in the terminal tail, or — for Claude — from the CLI's own
  * failed terminal `result` record, which is where current Claude Code reports an
  * expired login (`Failed to authenticate: this login reached its time limit …`,
@@ -657,10 +660,10 @@ function resolveResetHint(
  * A recognisable terminal limit banner is then a `rate-limit`, as is the
  * structural quota verdict above.
  * Then a CLI's own "not authenticated" banner in the terminal tail, or Claude's
- * own structural failure record naming one (issue #1478), is `auth` — recognised
- * for its message, not to retry, and checked before the trailing stall marker so an
- * unauthenticated run cannot be deferred and resumed onto a login only a human
- * can restore. Otherwise a stalled run is classified as `stalled`, and
+ * own structural failure record naming one (issue #1478), is `auth` — checked
+ * before the trailing stall marker so an unauthenticated run is never deferred as a
+ * stall and resumed onto a login only a human can restore; its own deferral waits for
+ * that login instead (issue #1502). Otherwise a stalled run is classified as `stalled`, and
  * everything else is a plain `error`.
  */
 export function classifyAgentFailure(
@@ -707,9 +710,9 @@ export function classifyAgentFailure(
 		};
 	}
 
-	// An unauthenticated CLI is terminal, not transient: no amount of waiting
-	// restores a login, so this is recognised for the headline's sake rather than
-	// to retry. Rate-limit signals return above because a structural quota result
+	// An unauthenticated CLI: no amount of waiting on a timer restores a login, so
+	// its deferral (issue #1502) waits for the login itself, in the dispatch gate,
+	// and the headline names it. Rate-limit signals return above because a structural quota result
 	// or terminal limit banner is more specific; auth still outranks the generic
 	// trailing stall marker below. `aborted` still wins above both, and so does a
 	// timeout that carried no structural quota verdict.

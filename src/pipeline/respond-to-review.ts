@@ -632,6 +632,7 @@ export async function runRespondToReviewPhase(
 				handle.path,
 				'respond-to-review',
 				resumed,
+				checkpoint !== undefined,
 			);
 			throw error;
 		}

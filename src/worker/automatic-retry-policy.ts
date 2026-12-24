@@ -7,7 +7,8 @@
  * since issue #1274, and `worktree-exists` for a run's own lease holder since #1421 —
  * `deferrableFailureOf` in `./consumer.ts`) on purpose. Those are transient by nature
  * and share one retry budget and one delay rule. The kinds listed here used to be
- * **terminal**: the run failed and only an operator's Retry brought it back. Each is
+ * **terminal**: the run failed and only an operator's Retry brought it back — a lost
+ * worker transport (issue #1075) and a logged-out agent CLI (issue #1502). Each is
  * admitted into the deferral machinery deliberately, with its own delay, its own bound and its own
  * wait reason, so that adding one is a reviewed decision recorded here rather than a
  * new branch in the consumer.
@@ -63,6 +64,25 @@ export const AUTOMATIC_RETRY_POLICIES: Partial<Record<AgentFailureKind, Automati
 		maxAttempts: 2,
 		waitReason: 'transport-lost',
 		label: "worker's connection lost",
+	},
+	/**
+	 * The agent CLI on the attempt's worker reported it is not logged in (issue #1502).
+	 * Terminal until then (issue #343), because waiting cannot restore a login — but
+	 * the wait no longer happens on this timer. The failure records the `(worker, CLI)`
+	 * pair as logged out (issue #1500), so the retry's dispatch gate routes it to
+	 * another eligible machine, or — when its work is preserved on the logged-out one,
+	 * or nothing else can run it — holds it token-free under `cli-logged-out` until
+	 * that machine's login check releases the record (issue #1501). Five minutes is
+	 * therefore only the gap before the gate is asked again, not the wait itself.
+	 * Three retries: a CLI that keeps failing its login right after the check passed
+	 * needs a human to look at it, and once they are spent the run fails with today's
+	 * `(authentication failed)` headline.
+	 */
+	auth: {
+		delayMs: 5 * 60 * 1000,
+		maxAttempts: 3,
+		waitReason: 'cli-login-retry',
+		label: 'agent CLI not logged in',
 	},
 };
 
