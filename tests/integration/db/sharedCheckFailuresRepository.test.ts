@@ -1,14 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getDb } from '../../../src/db/client.js';
 import {
+	claimEpisodeRepair,
 	claimEpisodeReport,
 	findStandingEpisodeCheckForHead,
+	findStandingEpisodeRepairTasks,
 	findStandingEpisodes,
+	isSharedCheckRepairTask,
 	listEpisodeAffectedHeads,
 	listRecentCheckFailureObservations,
 	listStandingEpisodesForRepository,
 	openEpisode,
 	recordCheckFailureObservations,
+	recordEpisodeRepair,
 	resolveEpisode,
 	stampEpisodeBaseHead,
 } from '../../../src/db/repositories/sharedCheckFailuresRepository.js';
@@ -165,5 +169,45 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		expect(
 			await listEpisodeAffectedHeads(PROJECT_ID, REPO, 'Verify', new Date(Date.now() + HOUR)),
 		).toEqual([]);
+	});
+
+	// issue #1489 — the base-branch repair's once-only claim and the reads keyed on its task.
+	it('lets one caller win the repair claim, and none on a resolved episode', async () => {
+		const { episode } = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo());
+		const claims = await Promise.all([
+			claimEpisodeRepair(episode.id),
+			claimEpisodeRepair(episode.id),
+		]);
+		expect(claims.filter(Boolean)).toHaveLength(1);
+
+		const { episode: other } = await openEpisode(PROJECT_ID, REPO, 'lint', longAgo());
+		await resolveEpisode(other.id, 'base-advanced');
+		expect(await claimEpisodeRepair(other.id)).toBe(false);
+	});
+
+	it('finds the recorded repair task while its episode stands, and within the grace once resolved', async () => {
+		const { episode } = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo());
+		expect(await findStandingEpisodeRepairTasks(PROJECT_ID, REPO, ['Verify'], longAgo())).toEqual(
+			[],
+		);
+		expect(await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', longAgo())).toBe(false);
+
+		await recordEpisodeRepair(episode.id, { workItemId: 'card-1', taskId: '900' });
+
+		expect(
+			await findStandingEpisodeRepairTasks(PROJECT_ID, REPO, ['Verify', 'lint'], longAgo()),
+		).toEqual([{ checkName: 'Verify', repairTaskId: '900' }]);
+		expect(await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', longAgo())).toBe(true);
+		expect(await isSharedCheckRepairTask(PROJECT_ID, REPO, '901', longAgo())).toBe(false);
+		expect(await isSharedCheckRepairTask(PROJECT_ID, 'other/repo', '900', longAgo())).toBe(false);
+
+		await resolveEpisode(episode.id, 'base-advanced');
+		expect(await findStandingEpisodeRepairTasks(PROJECT_ID, REPO, ['Verify'], longAgo())).toEqual(
+			[],
+		);
+		expect(await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', longAgo())).toBe(true);
+		expect(
+			await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', new Date(Date.now() + HOUR)),
+		).toBe(false);
 	});
 });

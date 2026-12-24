@@ -64,6 +64,14 @@ export const sharedCheckFailureObservations = pgTable(
  * red resumes the affected pull requests once and then resolves the episode
  * `base-advanced` — a pass that cannot settle every head leaves it standing for
  * the next (`resumeSharedCheckFailures`, `src/dispatch/shared-check-failure.ts`).
+ *
+ * The three `repair_*` columns are the base-branch repair (issue #1489): when the
+ * CI agent's diagnoses blame the base branch, SWARM files one repair card per
+ * episode. `repair_claimed_at` is its once-only claim (the `reported_at` pattern);
+ * `repair_work_item_id` and `repair_task_id` name the card and the task its
+ * Implementation runs as, so the consumer can exempt that task from the WIP limit
+ * and the approved-head policy can keep the repair's own pull request out of the
+ * episode it repairs.
  */
 export const sharedCheckFailureEpisodes = pgTable(
 	'shared_check_failure_episodes',
@@ -82,6 +90,12 @@ export const sharedCheckFailureEpisodes = pgTable(
 		resolution: text('resolution'),
 		/** The base branch's head when the episode opened; `null` until a read stamps it. */
 		baseHeadSha: text('base_head_sha'),
+		/** When the once-only base-branch repair was claimed (issue #1489); `null` until won. */
+		repairClaimedAt: timestamp('repair_claimed_at'),
+		/** The repair card's board id, once filed. */
+		repairWorkItemId: text('repair_work_item_id'),
+		/** The task id the repair card's Implementation runs as, once filed. */
+		repairTaskId: text('repair_task_id'),
 	},
 	(table) => [
 		uniqueIndex('uq_shared_check_failure_episodes_standing')

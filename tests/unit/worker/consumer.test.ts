@@ -432,6 +432,23 @@ vi.mock('@/db/repositories/wipSlotsRepository.js', () => ({
 	) => recordWipSlotPullRequest(projectId, repository, taskId, prNumber),
 }));
 
+/**
+ * The shared check failure ledger's WIP exemption read (issue #1489). Defaults to
+ * "not a repair", so every board-driven case asks for a slot exactly as before.
+ */
+const isSharedCheckRepairTask = vi.fn(
+	async (_projectId: string, _repository: string, _taskId: string, _resolvedAfter: Date) => false,
+);
+vi.mock('@/db/repositories/sharedCheckFailuresRepository.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@/db/repositories/sharedCheckFailuresRepository.js')>()),
+	isSharedCheckRepairTask: (
+		projectId: string,
+		repository: string,
+		taskId: string,
+		resolvedAfter: Date,
+	) => isSharedCheckRepairTask(projectId, repository, taskId, resolvedAfter),
+}));
+
 const refreshConflictResolutionClaim = vi.fn(
 	async (_key: string, _ttlSec: number, _dispatchId: string) => {},
 );
@@ -1166,6 +1183,8 @@ describe('processJob', () => {
 		rankDispatch.mockResolvedValue(true);
 		reserveWipSlot.mockReset();
 		reserveWipSlot.mockResolvedValue({ admitted: true, alreadyInFlight: false });
+		isSharedCheckRepairTask.mockReset();
+		isSharedCheckRepairTask.mockResolvedValue(false);
 		releaseWipSlot.mockReset();
 		releaseWipSlot.mockResolvedValue(false);
 		countWipSlots.mockReset();
@@ -7195,6 +7214,43 @@ describe('processJob', () => {
 			expect(outcome.status).toBe('phase-succeeded');
 			expect(reserveWipSlot).toHaveBeenCalledOnce();
 			expect(phaseCalls).toHaveLength(1);
+		});
+
+		it("starts a base-branch repair's Implementation without asking for a slot (issue #1489)", async () => {
+			isSharedCheckRepairTask.mockResolvedValueOnce(true);
+			reserveWipSlot.mockResolvedValue({ admitted: false, holders: HOLDERS });
+
+			const outcome = await processJob(
+				createMockPmWebhookJob(),
+				registryReturning(boardTrigger('implementation', '900')),
+			);
+
+			expect(outcome.status).toBe('phase-succeeded');
+			expect(isSharedCheckRepairTask).toHaveBeenCalledWith(
+				PROJECT.id,
+				PROJECT.repo,
+				'900',
+				expect.any(Date),
+			);
+			expect(reserveWipSlot).not.toHaveBeenCalled();
+			expect(deferDispatchToPending).not.toHaveBeenCalled();
+			expect(phaseCalls).toHaveLength(1);
+		});
+
+		it('still asks for a slot for an ordinary Implementation, and Planning never reads the exemption', async () => {
+			await processJob(createMockPmWebhookJob(), registryReturning(boardTrigger('implementation')));
+			expect(isSharedCheckRepairTask).toHaveBeenCalledOnce();
+			expect(reserveWipSlot).toHaveBeenCalledOnce();
+
+			await processJob(createMockPmWebhookJob(), registryReturning(boardTrigger('planning')));
+			expect(isSharedCheckRepairTask).toHaveBeenCalledOnce();
+			expect(reserveWipSlot).toHaveBeenCalledTimes(2);
+		});
+
+		it('asks for a slot when the exemption cannot be read', async () => {
+			isSharedCheckRepairTask.mockRejectedValueOnce(new Error('db down'));
+			await processJob(createMockPmWebhookJob(), registryReturning(boardTrigger('implementation')));
+			expect(reserveWipSlot).toHaveBeenCalledOnce();
 		});
 
 		it('runs Implementation of a ticket already in flight regardless of the count', async () => {
