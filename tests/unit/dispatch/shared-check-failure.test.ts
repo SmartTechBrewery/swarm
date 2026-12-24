@@ -1095,6 +1095,8 @@ describe('resumeSharedCheckFailures', () => {
 		resumeMerge.mockClear();
 		resumedHeads.clear();
 		const resolved = new Set<string>();
+		// The real claim is a conditional append to `rerun_passed_heads`: one winner per head.
+		const rerunPassedHeads = new Set<string>();
 		deps = {
 			// A resolved episode no longer stands (`resolved_at IS NULL`).
 			listStandingEpisodesForRepository: vi.fn(async () =>
@@ -1119,6 +1121,19 @@ describe('resumeSharedCheckFailures', () => {
 			claimEpisodeRerun: vi.fn(async () => true),
 			releaseEpisodeRerun: vi.fn(async () => undefined),
 			recordEpisodeRerunResult: vi.fn(async () => true),
+			claimEpisodeRerunPassedHead: vi.fn(
+				async (id: string, head: { prNumber: string; headSha: string }) => {
+					const key = `${id}:${head.prNumber}:${head.headSha}`;
+					if (rerunPassedHeads.has(key)) return false;
+					rerunPassedHeads.add(key);
+					return true;
+				},
+			),
+			releaseEpisodeRerunPassedHead: vi.fn(
+				async (id: string, head: { prNumber: string; headSha: string }) => {
+					rerunPassedHeads.delete(`${id}:${head.prNumber}:${head.headSha}`);
+				},
+			),
 			runAsPullRequestOperator: vi.fn(async (_project, _prNumber, fn) =>
 				fn({ workerId: 'worker-1', workerName: 'mbp' }),
 			),
@@ -1507,9 +1522,71 @@ describe('resumeSharedCheckFailures', () => {
 				expect.objectContaining({ episodeId: 'episode-1', prNumber: '11' }),
 			);
 
+			expect(deps.releaseEpisodeRerunPassedHead).toHaveBeenCalledWith('episode-1', {
+				prNumber: '11',
+				headSha: 'h11',
+			});
+
 			await resumeSharedCheckFailures(sameBase(), deps);
 			expect(rerunFailedChecks).toHaveBeenCalledTimes(2);
 			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h11'));
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('a retry pass after a provider error on one non-representative head does not re-run the check again on another head already re-run on an earlier pass', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+			]);
+			// #11's operator credential is rejected on every pass; #12 is re-run.
+			rerunFailedChecks.mockImplementation(async (_p: ProjectConfig, sha: string) =>
+				sha === 'h11'
+					? { status: 'provider-error', message: '401' }
+					: { status: 'requested', checks: ['Verify'] },
+			);
+			try {
+				await resumeSharedCheckFailures(sameBase(), deps);
+				await resumeSharedCheckFailures(sameBase(), deps);
+				await resumeSharedCheckFailures(sameBase(), deps);
+			} finally {
+				rerunFailedChecks.mockImplementation(async () => ({
+					status: 'requested',
+					checks: ['Verify'],
+				}));
+			}
+			const forHead = (sha: string) =>
+				rerunFailedChecks.mock.calls.filter(([, headSha]) => headSha === sha).length;
+			expect(forHead('h12')).toBe(1);
+			expect(forHead('h11')).toBe(3);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledTimes(1);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h12'));
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+		});
+
+		it('a head re-run on an earlier pass counts as settled, so the episode resolves rerun-passed once the erroring head succeeds', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+			]);
+			rerunFailedChecks.mockImplementationOnce(async () => ({
+				status: 'provider-error',
+				message: '502',
+			}));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+
+			await resumeSharedCheckFailures(sameBase(), deps);
+			const forHead = (sha: string) =>
+				rerunFailedChecks.mock.calls.filter(([, headSha]) => headSha === sha).length;
+			expect(forHead('h11')).toBe(2);
+			expect(forHead('h12')).toBe(1);
+			expect(resumeMerge).toHaveBeenCalledTimes(2);
+			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '10' }));
+			expect(deps.recordEpisodeRerunResult).toHaveBeenCalledWith('episode-1', 1, 'passed');
 			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
 		});
 
@@ -1528,6 +1605,11 @@ describe('resumeSharedCheckFailures', () => {
 			rerunFailedChecks.mockImplementationOnce(answer);
 			await resumeSharedCheckFailures(sameBase(), deps);
 			expect(deps.releaseReviewDispatch).not.toHaveBeenCalled();
+			// Not requested: the head's claim is handed back.
+			expect(deps.releaseEpisodeRerunPassedHead).toHaveBeenCalledWith('episode-1', {
+				prNumber: '11',
+				headSha: 'h11',
+			});
 			expect(resumeMerge).toHaveBeenCalledTimes(2);
 			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '11' }));
 			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');

@@ -118,7 +118,11 @@ export interface SharedCheckRepairAttempt {
  * `last_rerun_at` when the latest was requested; `rerun_pr_number` /
  * `rerun_head_sha` the head it was requested on; `last_rerun_result` `null` while
  * that re-run awaits its verdict, then `passed` or `failed`. A passing re-run
- * resolves the episode `rerun-passed`.
+ * resolves the episode `rerun-passed`. Before it does, every other affected head
+ * has the check re-run once too: `rerun_passed_heads` holds the
+ * `<prNumber>:<headSha>` key of each head whose re-run was requested, claimed by a
+ * conditional append, so a pass retrying an unsettled head never re-runs a head an
+ * earlier pass already re-ran.
  *
  * `failure_signature` is the failure the episode opened on (issue #1492): the
  * #1474 signature — the check's latest attempt and its first failed step — of the
@@ -171,6 +175,14 @@ export const sharedCheckFailureEpisodes = pgTable(
 		rerunPrNumber: text('rerun_pr_number'),
 		/** The latest spaced re-run's verdict — `passed` or `failed`; `null` while awaited. */
 		lastRerunResult: text('last_rerun_result'),
+		/**
+		 * The other affected heads (`<prNumber>:<headSha>`) the check was re-run on
+		 * after a spaced re-run passed — the once-only claim per head (issue #1491).
+		 */
+		rerunPassedHeads: jsonb('rerun_passed_heads')
+			.$type<string[]>()
+			.notNull()
+			.default(sql`'[]'::jsonb`),
 		/** The #1474 failure signature of the check on the head that opened it (issue #1492). */
 		failureSignature: jsonb('failure_signature').$type<AdjudicatedFailureSignature>(),
 		/** How many repair cards were filed for the episode (issue #1490). */

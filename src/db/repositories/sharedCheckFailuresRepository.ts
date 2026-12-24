@@ -622,6 +622,60 @@ export async function recordEpisodeRerunResult(
 	return rows.length > 0;
 }
 
+/** An affected head's key in `rerun_passed_heads`. */
+function rerunPassedHeadKey(head: { prNumber: string; headSha: string }): string {
+	return `${head.prNumber}:${head.headSha}`;
+}
+
+/**
+ * Claim the once-only re-run of an episode's check on one *other* affected head
+ * after a spaced re-run passed (issue #1491) — a conditional append of the head's
+ * key to `rerun_passed_heads`, applied only while the episode is unresolved and the
+ * key is absent, so of every caller (or pass) asking for the same head exactly one
+ * wins, `true` only for that one.
+ */
+export async function claimEpisodeRerunPassedHead(
+	episodeId: string,
+	head: { prNumber: string; headSha: string },
+): Promise<boolean> {
+	const key = rerunPassedHeadKey(head);
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunPassedHeads: sql`${sharedCheckFailureEpisodes.rerunPassedHeads} || jsonb_build_array(${key}::text)`,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				sql`NOT (${sharedCheckFailureEpisodes.rerunPassedHeads} ? ${key}::text)`,
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/**
+ * Hand back a head claimed by {@link claimEpisodeRerunPassedHead} when its re-run
+ * was not requested, so a later pass may ask for it again.
+ */
+export async function releaseEpisodeRerunPassedHead(
+	episodeId: string,
+	head: { prNumber: string; headSha: string },
+): Promise<void> {
+	await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunPassedHeads: sql`${sharedCheckFailureEpisodes.rerunPassedHeads} - ${rerunPassedHeadKey(head)}::text`,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+			),
+		);
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**

@@ -6,6 +6,7 @@ import {
 	claimEpisodeRepairExhaustedReport,
 	claimEpisodeReport,
 	claimEpisodeRerun,
+	claimEpisodeRerunPassedHead,
 	claimNextEpisodeRepairAttempt,
 	findRerunPassedResolutions,
 	findStandingEpisodeCheckForHead,
@@ -24,6 +25,7 @@ import {
 	recordEpisodeRepair,
 	recordEpisodeRerunResult,
 	releaseEpisodeRerun,
+	releaseEpisodeRerunPassedHead,
 	resolveEpisode,
 	type SharedCheckRepairAttempt,
 	stampEpisodeBaseHead,
@@ -283,6 +285,37 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		expect(after).toEqual(before);
 		// The same attempt can be claimed again.
 		expect(await claimEpisodeRerun(episode.id, 1, { prNumber: '11', headSha: 'h11' })).toBe(true);
+	});
+
+	it("claims a head's rerun-passed re-run once per episode, again only after a release", async () => {
+		const { episode } = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo());
+		const h11 = { prNumber: '11', headSha: 'h11' };
+		const claims = await Promise.all([
+			claimEpisodeRerunPassedHead(episode.id, h11),
+			claimEpisodeRerunPassedHead(episode.id, h11),
+		]);
+		expect(claims.filter(Boolean)).toHaveLength(1);
+		// A later pass finds it claimed; another head, or the same PR on a new head, is not.
+		expect(await claimEpisodeRerunPassedHead(episode.id, h11)).toBe(false);
+		expect(await claimEpisodeRerunPassedHead(episode.id, { prNumber: '12', headSha: 'h12' })).toBe(
+			true,
+		);
+		expect(await claimEpisodeRerunPassedHead(episode.id, { prNumber: '11', headSha: 'h11b' })).toBe(
+			true,
+		);
+
+		await releaseEpisodeRerunPassedHead(episode.id, h11);
+		const [row] = await getDb()
+			.select({ heads: sharedCheckFailureEpisodes.rerunPassedHeads })
+			.from(sharedCheckFailureEpisodes)
+			.where(eq(sharedCheckFailureEpisodes.id, episode.id));
+		expect(row?.heads).toEqual(['12:h12', '11:h11b']);
+		expect(await claimEpisodeRerunPassedHead(episode.id, h11)).toBe(true);
+
+		await resolveEpisode(episode.id, 'rerun-passed');
+		expect(await claimEpisodeRerunPassedHead(episode.id, { prNumber: '13', headSha: 'h13' })).toBe(
+			false,
+		);
 	});
 
 	// issue #1489 — the base-branch repair's once-only claim and the reads keyed on its task.

@@ -1949,8 +1949,9 @@ a pull request when all of these hold:
   re-ran first is resumed as when the base advances. A time-dependent or
   environmental failure therefore does not hold them for the full 24 hours. If
   one of those re-runs could not be requested (the provider answered with an
-  error), the shared failure stays open and SWARM tries again five minutes later.
-  Where the provider cannot re-run checks at all, that pull request is resumed as
+  error), the shared failure stays open and SWARM tries again five minutes later
+  — on that pull request only: one whose checks were already re-run is never
+  re-run a second time for the same shared failure. Where the provider cannot re-run checks at all, that pull request is resumed as
   when the base advances instead. The failure sightings the passing re-run
   disproved cannot open a new shared failure afterwards; only fresh ones can. If the re-run fails, the shared
   failure stays open for the next one. After the third, it stays open until the

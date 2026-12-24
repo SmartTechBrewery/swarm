@@ -102,6 +102,7 @@ import {
 	claimEpisodeRepair,
 	claimEpisodeReport,
 	claimEpisodeRerun,
+	claimEpisodeRerunPassedHead,
 	findRerunPassedResolutions,
 	findStandingEpisodeRepairTasks,
 	findStandingEpisodes,
@@ -113,6 +114,7 @@ import {
 	recordEpisodeRepair,
 	recordEpisodeRerunResult,
 	releaseEpisodeRerun,
+	releaseEpisodeRerunPassedHead,
 	resolveEpisode,
 	type SharedCheckFailureEpisode,
 	type SharedCheckRepairAttempt,
@@ -1134,6 +1136,8 @@ export interface SharedCheckResumeDeps {
 	claimEpisodeRerun: typeof claimEpisodeRerun;
 	releaseEpisodeRerun: typeof releaseEpisodeRerun;
 	recordEpisodeRerunResult: typeof recordEpisodeRerunResult;
+	claimEpisodeRerunPassedHead: typeof claimEpisodeRerunPassedHead;
+	releaseEpisodeRerunPassedHead: typeof releaseEpisodeRerunPassedHead;
 	runAsPullRequestOperator: typeof runAsPullRequestOperator;
 	releaseReviewDispatch: typeof releaseReviewDispatch;
 }
@@ -1151,6 +1155,9 @@ const defaultResumeDeps: SharedCheckResumeDeps = {
 	releaseEpisodeRerun: (before) => releaseEpisodeRerun(before),
 	recordEpisodeRerunResult: (episodeId, rerunCount, result) =>
 		recordEpisodeRerunResult(episodeId, rerunCount, result),
+	claimEpisodeRerunPassedHead: (episodeId, head) => claimEpisodeRerunPassedHead(episodeId, head),
+	releaseEpisodeRerunPassedHead: (episodeId, head) =>
+		releaseEpisodeRerunPassedHead(episodeId, head),
 	runAsPullRequestOperator: (project, prNumber, fn) =>
 		runAsPullRequestOperator(project, prNumber, fn),
 	releaseReviewDispatch: (key) => releaseReviewDispatch(key),
@@ -1378,8 +1385,14 @@ async function resumeHeadMerge(
  * representative — and refuse it again. So the episode's check is re-run here too,
  * as the head's operator, and the head's PR+SHA claim released, exactly as for the
  * representative: its green `checks` event then re-arms its merge.
- *  - `provider-error` (or a throw) → unsettled: the verdict stays awaited and the
- *    next pass tries again;
+ *
+ * At most once per (episode, pull request, head): the re-run is claimed first
+ * ({@link claimEpisodeRerunPassedHead}), and a head an earlier pass already re-ran
+ * answers settled without asking the provider again — so a pass retrying another
+ * head that stayed unsettled never re-runs CI on this one a second time. The claim
+ * is kept only when the re-run was `requested`; any other answer hands it back.
+ *  - `provider-error` → unsettled: the verdict stays awaited and the next pass
+ *    tries again;
  *  - `requested` → settled;
  *  - anything else (`nothing-to-rerun` — no check is red on it any more —,
  *    `unsupported`, no operator to re-run as) → merge automation's resume, as
@@ -1393,7 +1406,18 @@ async function rerunAffectedHead(
 	deps: SharedCheckResumeDeps,
 ): Promise<boolean> {
 	const context = { episodeId: head.episodeId, prNumber: head.prNumber, headSha: head.headSha };
+	const key = { prNumber: head.prNumber, headSha: head.headSha };
+	if (!(await deps.claimEpisodeRerunPassedHead(head.episodeId, key))) {
+		logger.debug(
+			'shared check failure: the passed shared check was already re-run on this head — settled',
+			context,
+		);
+		return true;
+	}
 	const outcome = await rerunHeadAsOperator(input, head, deps);
+	if (outcome.status !== 'requested') {
+		await deps.releaseEpisodeRerunPassedHead(head.episodeId, key);
+	}
 	if (outcome.status === 'provider-error') {
 		logger.warn(
 			'shared check failure: could not re-run the check on an affected head — retrying next pass',

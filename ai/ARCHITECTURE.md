@@ -1262,6 +1262,15 @@ and that refusal, adjudicated against a resolved episode, could open a fresh
 one. So `rerunAffectedHead` re-runs the check on it too, through the same
 `runAsPullRequestOperator` + `rerunFailedChecks` call, and on `requested`
 releases its PR+SHA claim so its own green `checks` event re-arms its merge.
+That re-run is once-only per (episode, pull request, head): it is claimed first
+by a conditional append of `<prNumber>:<headSha>` to the episode's
+`rerun_passed_heads` (`jsonb default '[]'`, migration `0110`;
+`claimEpisodeRerunPassedHead`, conditional on the key being absent and the
+episode unresolved), and a head already claimed answers settled without asking
+the provider again. Without it, a pass retrying one unsettled head would re-run
+CI again on every head an earlier pass already re-ran — each time that head's
+red re-run finished, for up to 24 h. The claim is kept only on `requested`; any
+other answer hands it back (`releaseEpisodeRerunPassedHead`).
 `provider-error` (or a throw) leaves that head unsettled. `nothing-to-rerun`,
 `unsupported` or no operator fall back to merge automation's resume. Only once
 every head is settled is the verdict recorded `passed` and the episode resolved
