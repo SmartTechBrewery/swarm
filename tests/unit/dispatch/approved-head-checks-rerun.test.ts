@@ -82,8 +82,6 @@ import {
 	APPROVED_HEAD_RERUN_GAPS_MS,
 	approvedHeadRerunInFlight,
 	describeVerdictAgainstLatest,
-	failureMateriallyChanged,
-	failureSignatureOf,
 	MAX_APPROVED_HEAD_RERUNS,
 	nextApprovedHeadRerunDueAt,
 	RERUN_DUE_RECHECK_MARGIN_MS,
@@ -93,6 +91,7 @@ import {
 	recoverAdjudicatedApprovedHead,
 	summarizeAttemptRunners,
 } from '@/dispatch/approved-head-checks-rerun.js';
+import { failureMateriallyChanged, failureSignatureOf } from '@/dispatch/failure-signature.js';
 import { PullRequestOperatorUnavailableError } from '@/identity/pull-request-operator.js';
 import { deliveryIdentity, type ScmDeliveryProvider } from '@/scm/delivery.js';
 import type { CheckAttemptRunner, RerunFailedChecksOutcome } from '@/scm/types.js';
@@ -865,6 +864,12 @@ describe('failureMateriallyChanged', () => {
 
 	it('is no change while the latest attempt is not newer than the verdict’s', () => {
 		expect(failureMateriallyChanged(judged(null), latest('Test', 1))).toBe(false);
+	});
+
+	it('compares another head by its step alone, not its attempt (issue #1492)', () => {
+		expect(failureMateriallyChanged(judged('Lint'), latest('Test', 1), 'other-head')).toBe(true);
+		expect(failureMateriallyChanged(judged('Lint'), latest('Lint', 3), 'other-head')).toBe(false);
+		expect(failureMateriallyChanged(judged('Lint'), latest(null, 1), 'other-head')).toBe(false);
 	});
 });
 

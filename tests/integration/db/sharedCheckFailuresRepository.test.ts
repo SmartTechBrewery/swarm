@@ -82,6 +82,21 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		).toEqual(['Verify']);
 	});
 
+	it('keeps the failure signature an episode opened on (issue #1492)', async () => {
+		const signature = [{ check: 'Verify', attempt: 2, failedStep: 'Run unit tests' }];
+		const first = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo(), signature);
+		const second = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo(), [
+			{ check: 'Verify', attempt: 1, failedStep: 'Lint' },
+		]);
+		const unsigned = await openEpisode(PROJECT_ID, REPO, 'lint', longAgo());
+
+		expect(first.episode.failureSignature).toEqual(signature);
+		expect(second.episode.failureSignature).toEqual(signature);
+		expect(unsigned.episode.failureSignature).toBeNull();
+		const standing = await findStandingEpisodes(PROJECT_ID, REPO, ['Verify'], longAgo());
+		expect(standing.map((row) => row.failureSignature)).toEqual([signature]);
+	});
+
 	it('resolves an expired episode and opens its successor', async () => {
 		const old = await openEpisode(PROJECT_ID, REPO, 'Verify', longAgo());
 		// Everything opened up to now counts as expired.

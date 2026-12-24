@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
-import { index, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects.js';
+import type { AdjudicatedFailureSignature } from './reviewVerdicts.js';
 
 /**
  * One sighting of a check failing on an approved pull-request head whose red
@@ -72,6 +73,13 @@ export const sharedCheckFailureObservations = pgTable(
  * Implementation runs as, so the consumer can exempt that task from the WIP limit
  * and the approved-head policy can keep the repair's own pull request out of the
  * episode it repairs.
+ *
+ * `failure_signature` is the failure the episode opened on (issue #1492): the
+ * #1474 signature — the check's latest attempt and its first failed step — of the
+ * head whose sighting opened it, written with the row. A head failing the same
+ * check in a different concrete step is not absorbed into the episode and is
+ * judged per head instead. `null` when the provider reported no steps, which
+ * keeps the absorption unconditional.
  */
 export const sharedCheckFailureEpisodes = pgTable(
 	'shared_check_failure_episodes',
@@ -96,6 +104,8 @@ export const sharedCheckFailureEpisodes = pgTable(
 		repairWorkItemId: text('repair_work_item_id'),
 		/** The task id the repair card's Implementation runs as, once filed. */
 		repairTaskId: text('repair_task_id'),
+		/** The #1474 failure signature of the check on the head that opened it (issue #1492). */
+		failureSignature: jsonb('failure_signature').$type<AdjudicatedFailureSignature>(),
 	},
 	(table) => [
 		uniqueIndex('uq_shared_check_failure_episodes_standing')

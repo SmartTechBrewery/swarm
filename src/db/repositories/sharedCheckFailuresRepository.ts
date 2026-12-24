@@ -24,6 +24,7 @@
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
 import { getDb } from '../client.js';
+import type { AdjudicatedFailureSignature } from '../schema/reviewVerdicts.js';
 import {
 	sharedCheckFailureEpisodes,
 	sharedCheckFailureObservations,
@@ -49,6 +50,11 @@ export interface SharedCheckFailureEpisode {
 	checkName: string;
 	openedAt: Date;
 	reportedAt: Date | null;
+	/**
+	 * The #1474 failure signature of the check on the head that opened the episode
+	 * (issue #1492); `null` when the provider reported no steps.
+	 */
+	failureSignature: AdjudicatedFailureSignature | null;
 }
 
 /** A standing episode as the base-branch-health sweep reads it (issue #1471). */
@@ -65,6 +71,7 @@ const episodeColumns = {
 	checkName: sharedCheckFailureEpisodes.checkName,
 	openedAt: sharedCheckFailureEpisodes.openedAt,
 	reportedAt: sharedCheckFailureEpisodes.reportedAt,
+	failureSignature: sharedCheckFailureEpisodes.failureSignature,
 };
 
 /**
@@ -145,12 +152,15 @@ export async function findStandingEpisodes(
  * `expiredAtOrBefore` is first resolved `expired`, in the same transaction, so it
  * cannot hold the partial unique index against its successor. When another caller
  * holds the standing episode already, that one is answered with `created: false`.
+ * `failureSignature` is written with a new row only (issue #1492): a standing
+ * episode keeps the signature it opened on.
  */
 export async function openEpisode(
 	projectId: string,
 	repository: string,
 	checkName: string,
 	expiredAtOrBefore: Date,
+	failureSignature: AdjudicatedFailureSignature | null = null,
 ): Promise<{ episode: SharedCheckFailureEpisode; created: boolean }> {
 	return await getDb().transaction(async (tx) => {
 		const unresolvedOf = and(
@@ -165,7 +175,7 @@ export async function openEpisode(
 			.where(and(unresolvedOf, lte(sharedCheckFailureEpisodes.openedAt, expiredAtOrBefore)));
 		const inserted = await tx
 			.insert(sharedCheckFailureEpisodes)
-			.values({ projectId, repository, checkName })
+			.values({ projectId, repository, checkName, failureSignature })
 			.onConflictDoNothing()
 			.returning(episodeColumns);
 		if (inserted[0]) return { episode: inserted[0], created: true };

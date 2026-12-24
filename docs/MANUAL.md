@@ -1915,7 +1915,13 @@ a pull request when all of these hold:
   per-pull-request notice or comment, and makes no Resolve problem attempt on
   them. Fix or de-flake the check on the base branch, or re-run a pull
   request's checks by hand: a green re-run merges as usual. A pull request
-  failing on its own keeps the per-head re-runs above. When the base branch
+  failing on its own keeps the per-head re-runs above, and so does one failing
+  the same check **for a different reason** (issue #1492): where the provider
+  reports which step failed (GitHub does), the shared failure remembers the step
+  it was first seen failing in, and a pull request whose check fails in another
+  step is not counted as part of it — SWARM diagnoses that failure on its own
+  (re-runs, Respond-to-CI), whether or not it is SWARM's own repair pull request.
+  When the base branch
   moves on and is not red (a fix merged, or anything else landed), SWARM's
   five-minute base-branch check tries each affected approved pull request once
   more and then closes the shared failure (issue #1471; a check that cannot
