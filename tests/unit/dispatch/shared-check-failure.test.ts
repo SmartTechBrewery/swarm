@@ -10,11 +10,16 @@ import type {
 	StandingSharedCheckFailureEpisode,
 } from '@/db/repositories/sharedCheckFailuresRepository.js';
 import {
+	composeRepairBrief,
+	type DiagnosedHead,
 	MAX_SHARED_CHECK_PROBES,
 	type NoteAdjudicatedCheckFailuresInput,
 	noteAdjudicatedCheckFailures,
+	REPAIR_BRIEF_TESTS_MAX,
+	REPAIR_NEVER_WEAKEN_RULE,
 	type ResumeAffectedHead,
 	type ResumeSharedCheckFailuresInput,
+	repairWarranted,
 	resumeSharedCheckFailures,
 	SHARED_CHECK_EPISODE_MAX_AGE_MS,
 	SHARED_CHECK_WINDOW_MS,
@@ -23,13 +28,15 @@ import {
 	type SharedCheckFailureDeps,
 	type SharedCheckResumeDeps,
 	sharedCheckCandidates,
+	sharedCheckRepairMarker,
 	summarizeSharedDiagnoses,
 	summarizeSharedRunners,
 } from '@/dispatch/shared-check-failure.js';
+import type { WorkItem } from '@/pm/types.js';
 import type { CiDiagnosis } from '@/scm/ci-diagnosis.js';
 import type { CheckAttemptRunner, PullRequestDetails } from '@/scm/types.js';
 import type { MergeResumeResult } from '@/worker/merge-automation.js';
-import { createMockProjectConfig } from '../../helpers/factories.js';
+import { createMockProjectConfig, createMockWorkItem } from '../../helpers/factories.js';
 
 const PROJECT = createMockProjectConfig({ autoMerge: true });
 const NOW = new Date('2026-11-15T12:00:00.000Z');
@@ -124,6 +131,16 @@ describe('noteAdjudicatedCheckFailures', () => {
 	const getBranchHead = vi.fn(async (_p: ProjectConfig, _branch: string, _persona?: string) =>
 		Promise.resolve<string | null>('base-1'),
 	);
+	const REPAIR_CARD = createMockWorkItem({
+		id: 'card-repair',
+		url: `https://github.com/${PROJECT.repo}/issues/900`,
+		taskRef: '900',
+		taskRepository: PROJECT.repo,
+	});
+	const findWorkItemByDescriptionMarker = vi.fn(
+		async (_marker: string, _repository?: string): Promise<WorkItem | undefined> => undefined,
+	);
+	const createWorkItem = vi.fn(async (_input: unknown): Promise<WorkItem> => REPAIR_CARD);
 
 	function input(
 		overrides: Partial<NoteAdjudicatedCheckFailuresInput> = {},
@@ -160,7 +177,17 @@ describe('noteAdjudicatedCheckFailures', () => {
 			stampEpisodeBaseHead: vi.fn(async () => true),
 			createFailedRun: vi.fn(async () => 'run-report'),
 			findCiDiagnosisForHead: vi.fn(async () => undefined),
+			findStandingEpisodeRepairTasks: vi.fn(async () => []),
+			findTaskIdForPrBranch: vi.fn(async () => undefined),
+			claimEpisodeRepair: vi.fn(async () => true),
+			recordEpisodeRepair: vi.fn(async () => {}),
+			repairBoard: vi.fn(() => ({ findWorkItemByDescriptionMarker, createWorkItem })),
+			enqueueRepairImplementation: vi.fn(async () => {}),
 		} as unknown as typeof deps;
+		findWorkItemByDescriptionMarker.mockReset();
+		findWorkItemByDescriptionMarker.mockResolvedValue(undefined);
+		createWorkItem.mockReset();
+		createWorkItem.mockResolvedValue(REPAIR_CARD);
 	});
 
 	it('records the sighting and stays per-head for a pull request failing on its own', async () => {
@@ -377,6 +404,231 @@ describe('noteAdjudicatedCheckFailures', () => {
 	it('does nothing for a head that names no failing check', async () => {
 		expect((await noteAdjudicatedCheckFailures(input({ failedChecks: [] }), deps)).size).toBe(0);
 		expect(deps.recordCheckFailureObservations).not.toHaveBeenCalled();
+	});
+
+	describe('base-branch repair (issue #1489)', () => {
+		function blameBase(): void {
+			deps.findCiDiagnosisForHead.mockImplementation(async (_p, _r, prNumber, headSha) =>
+				diagnosis({ headSha, failingTests: [`tests/unit/${prNumber}.test.ts`] }),
+			);
+		}
+
+		it('files one repair card and starts its Implementation when the base branch is blamed', async () => {
+			blameBase();
+			const shared = await noteAdjudicatedCheckFailures(input(), deps);
+			expect([...shared]).toEqual(['Verify']);
+			expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
+			expect(deps.claimEpisodeRepair).toHaveBeenCalledWith('episode-1');
+			expect(findWorkItemByDescriptionMarker).toHaveBeenCalledWith(
+				sharedCheckRepairMarker('episode-1'),
+				PROJECT.repo,
+			);
+			expect(createWorkItem).toHaveBeenCalledTimes(1);
+			const card = createWorkItem.mock.calls[0][0] as {
+				title: string;
+				description: string;
+				status: string;
+				labels: string[];
+				repository: string;
+			};
+			expect(card).toMatchObject({ status: 'todo', labels: ['swarm'], repository: PROJECT.repo });
+			expect(card.description).toContain('tests/unit/10.test.ts');
+			expect(card.description).toContain('tests/unit/11.test.ts');
+			expect(card.description).toContain(REPAIR_NEVER_WEAKEN_RULE);
+			expect(card.description).toContain('base-1');
+			expect(card.description).toContain(sharedCheckRepairMarker('episode-1'));
+			expect(deps.recordEpisodeRepair).toHaveBeenCalledWith('episode-1', {
+				workItemId: 'card-repair',
+				taskId: '900',
+			});
+			expect(deps.enqueueRepairImplementation).toHaveBeenCalledWith(
+				PROJECT,
+				'card-repair',
+				'episode-1',
+			);
+		});
+
+		it.each([
+			['no head has a diagnosis', []],
+			['the CI environment is blamed', ['base-branch', 'environment']],
+			['only flaky or pull-request causes are stated', ['flaky', 'pull-request']],
+		] as const)('files no repair when %s', async (_name, causes) => {
+			deps.findCiDiagnosisForHead.mockImplementation(async (_p, _r, prNumber, headSha) => {
+				const cause = causes[Number(prNumber) - 10];
+				return cause ? diagnosis({ headSha, cause }) : undefined;
+			});
+			await noteAdjudicatedCheckFailures(input(), deps);
+			expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
+			expect(deps.claimEpisodeRepair).not.toHaveBeenCalled();
+			expect(createWorkItem).not.toHaveBeenCalled();
+			expect(deps.enqueueRepairImplementation).not.toHaveBeenCalled();
+		});
+
+		it('files nothing for the caller that loses the repair claim', async () => {
+			blameBase();
+			deps.claimEpisodeRepair.mockResolvedValue(false);
+			await noteAdjudicatedCheckFailures(input(), deps);
+			expect(createWorkItem).not.toHaveBeenCalled();
+			expect(deps.enqueueRepairImplementation).not.toHaveBeenCalled();
+		});
+
+		it('adopts a card an earlier attempt already filed instead of creating another', async () => {
+			blameBase();
+			findWorkItemByDescriptionMarker.mockResolvedValue(REPAIR_CARD);
+			await noteAdjudicatedCheckFailures(input(), deps);
+			expect(createWorkItem).not.toHaveBeenCalled();
+			expect(deps.recordEpisodeRepair).toHaveBeenCalledWith('episode-1', {
+				workItemId: 'card-repair',
+				taskId: '900',
+			});
+			expect(deps.enqueueRepairImplementation).toHaveBeenCalledTimes(1);
+		});
+
+		it('logs a failed card creation and still writes the report', async () => {
+			blameBase();
+			createWorkItem.mockRejectedValue(new Error('board down'));
+			const shared = await noteAdjudicatedCheckFailures(input(), deps);
+			expect([...shared]).toEqual(['Verify']);
+			expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
+			expect(deps.recordEpisodeRepair).not.toHaveBeenCalled();
+			expect(logger.error).toHaveBeenCalledWith(
+				'shared check failure: could not start the base-branch repair',
+				expect.objectContaining({ episodeId: 'episode-1', error: 'board down' }),
+			);
+		});
+
+		it('does not start a card that names no task in the repository', async () => {
+			blameBase();
+			createWorkItem.mockResolvedValue(
+				createMockWorkItem({ id: 'draft', taskRef: undefined, taskRepository: undefined }),
+			);
+			await noteAdjudicatedCheckFailures(input(), deps);
+			expect(deps.recordEpisodeRepair).not.toHaveBeenCalled();
+			expect(deps.enqueueRepairImplementation).not.toHaveBeenCalled();
+		});
+
+		it("never records or absorbs the repair's own pull request into the episode it repairs", async () => {
+			deps.findStandingEpisodeRepairTasks.mockResolvedValue([
+				{ checkName: 'Verify', repairTaskId: '900' },
+			]);
+			deps.findStandingEpisodes.mockResolvedValue([EPISODE]);
+			getPullRequest.mockResolvedValueOnce(
+				pullRequest({ number: 20, headSha: 'h20', headBranch: 'issue-900' }),
+			);
+			deps.findTaskIdForPrBranch.mockResolvedValue('900');
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '20', headSha: 'h20' }),
+				deps,
+			);
+			expect(shared.size).toBe(0);
+			expect(deps.findTaskIdForPrBranch).toHaveBeenCalledWith(PROJECT, 'issue-900');
+			expect(deps.recordCheckFailureObservations).not.toHaveBeenCalled();
+			expect(deps.findStandingEpisodes).not.toHaveBeenCalled();
+		});
+
+		it('still absorbs another pull request while a repair stands, and its other checks', async () => {
+			deps.findStandingEpisodeRepairTasks.mockResolvedValue([
+				{ checkName: 'Verify', repairTaskId: '900' },
+			]);
+			deps.findStandingEpisodes.mockResolvedValue([EPISODE]);
+			getPullRequest.mockResolvedValueOnce(
+				pullRequest({ number: 12, headSha: 'h12', headBranch: 'issue-500' }),
+			);
+			deps.findTaskIdForPrBranch.mockResolvedValue('500');
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+			expect(deps.recordCheckFailureObservations).toHaveBeenCalledWith(
+				expect.objectContaining({ prNumber: '12' }),
+				['Verify'],
+			);
+		});
+
+		it('reads no pull request when no repair stands', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([EPISODE]);
+			await noteAdjudicatedCheckFailures(input({ prNumber: '12', headSha: 'h12' }), deps);
+			expect(getPullRequest).not.toHaveBeenCalled();
+			expect(deps.findTaskIdForPrBranch).not.toHaveBeenCalled();
+		});
+	});
+});
+
+describe('repairWarranted', () => {
+	it('wants a base-branch cause and no environment cause', () => {
+		expect(repairWarranted([diagnosis({ cause: 'base-branch' })])).toBe(true);
+		expect(repairWarranted([diagnosis({ cause: 'base-branch' }), diagnosis({ cause: null })])).toBe(
+			true,
+		);
+		expect(
+			repairWarranted([diagnosis({ cause: 'base-branch' }), diagnosis({ cause: 'flaky' })]),
+		).toBe(true);
+		expect(
+			repairWarranted([diagnosis({ cause: 'base-branch' }), diagnosis({ cause: 'environment' })]),
+		).toBe(false);
+		expect(repairWarranted([diagnosis({ cause: 'flaky' })])).toBe(false);
+		expect(repairWarranted([])).toBe(false);
+	});
+});
+
+describe('composeRepairBrief', () => {
+	const affected = [
+		{ prNumber: '10', headSha: 'h10' },
+		{ prNumber: '11', headSha: 'h11' },
+	];
+
+	it('names the check, the tests, each pull request, the base head and the never-weaken rule', () => {
+		const diagnosed: DiagnosedHead[] = [
+			{ head: affected[0], diagnosis: diagnosis({ failingTests: ['a.test.ts', 'b.test.ts'] }) },
+		];
+		const { title, description } = composeRepairBrief({
+			repository: 'acme/app',
+			baseBranch: 'main',
+			baseHeadSha: 'base-1',
+			check: 'Verify',
+			affected,
+			diagnosed,
+			episodeId: 'episode-1',
+		});
+		expect(title).toContain('Verify');
+		expect(description).toContain('**Check:** `Verify`');
+		expect(description).toContain('`main` at `base-1`');
+		expect(description).toContain('- `a.test.ts`');
+		expect(description).toContain('- `b.test.ts`');
+		expect(description).toContain(
+			'- #10 at `h10` — attributed to the base branch: "The base branch fails the same test."',
+		);
+		expect(description).toContain('- #11 at `h11` — no diagnosis recorded');
+		expect(description).toContain(
+			'never skip, delete, `.only`/`.skip`, loosen assertions or raise timeouts merely to pass',
+		);
+		expect(description).toContain(sharedCheckRepairMarker('episode-1'));
+	});
+
+	it('caps the tests, and says so when none were named or the base head is unknown', () => {
+		const many = Array.from({ length: REPAIR_BRIEF_TESTS_MAX + 3 }, (_, i) => `t${i}`);
+		const capped = composeRepairBrief({
+			repository: 'acme/app',
+			baseBranch: 'main',
+			baseHeadSha: null,
+			check: 'Verify',
+			affected,
+			diagnosed: [{ head: affected[0], diagnosis: diagnosis({ failingTests: many }) }],
+			episodeId: 'e',
+		}).description;
+		expect(capped).toContain('…and 3 more');
+		expect(capped).toContain('its head could not be read');
+		const none = composeRepairBrief({
+			repository: 'acme/app',
+			baseBranch: 'main',
+			baseHeadSha: 'b',
+			check: 'Verify',
+			affected,
+			diagnosed: [],
+			episodeId: 'e',
+		}).description;
+		expect(none).toContain('None named');
 	});
 });
 

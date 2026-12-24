@@ -114,6 +114,7 @@ import { derivePreRunPendingPayload, deriveRetryJobPayload } from '../dispatch/r
 import {
 	admitTicket,
 	type BoardTriggerResult,
+	isWipExemptTicket,
 	rankAdmittedTicketDispatch,
 	recordTicketPullRequest,
 	releaseTicketSlot,
@@ -6609,16 +6610,26 @@ async function processClaimedDispatch(
 	// deferral here leaks nothing. A late result adopted for this very phase already
 	// ran — it asks nothing, as it asks the worker gate nothing. A ticket admitted as
 	// already in flight is re-ranked from the board rank to in-flight work (issue
-	// #1191), so any later wait of this dispatch competes ahead of new starts.
+	// #1191), so any later wait of this dispatch competes ahead of new starts. A shared
+	// check failure's base-branch repair (issue #1489) is exempt and asks nothing.
 	if (
 		isBoardTrigger(trigger) &&
 		!(job.adoptedResult && adoptedResultMatchesTrigger(job.adoptedResult, trigger))
 	) {
-		const admission = await admitTicket(project, trigger, dispatch.id);
-		if (!admission.admitted) {
-			return handleWipLimitDeferral(dispatch, job, trigger, project, admission.holders);
+		if (await isWipExemptTicket(project, trigger)) {
+			logger.info('wip-limit: base-branch repair — exempt from the WIP limit', {
+				projectId: project.id,
+				repository: project.repo,
+				taskId: trigger.taskId,
+				phase: trigger.phase,
+			});
+		} else {
+			const admission = await admitTicket(project, trigger, dispatch.id);
+			if (!admission.admitted) {
+				return handleWipLimitDeferral(dispatch, job, trigger, project, admission.holders);
+			}
+			await rankAdmittedTicketDispatch(dispatch, admission);
 		}
-		await rankAdmittedTicketDispatch(dispatch, admission);
 	}
 
 	// Nothing may be dispatched into a task another phase is executing against: the

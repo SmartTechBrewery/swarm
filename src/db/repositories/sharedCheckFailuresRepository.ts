@@ -13,9 +13,15 @@
  * ({@link listStandingEpisodesForRepository}, {@link stampEpisodeBaseHead}), the
  * once-only `base-advanced` resolution ({@link resolveEpisode}) and the heads an
  * episode covered ({@link listEpisodeAffectedHeads}).
+ *
+ * The base-branch repair (issue #1489) adds a once-only claim on filing an
+ * episode's repair card ({@link claimEpisodeRepair}), the card and task it filed
+ * ({@link recordEpisodeRepair}), and the two reads that key on that task: the WIP
+ * exemption ({@link isSharedCheckRepairTask}) and the standing repairs a repair
+ * pull request must not be absorbed into ({@link findStandingEpisodeRepairTasks}).
  */
 
-import { and, desc, eq, gt, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 
 import { getDb } from '../client.js';
 import {
@@ -323,4 +329,99 @@ export async function listEpisodeAffectedHeads(
 		if (!latest.has(row.prNumber)) latest.set(row.prNumber, row);
 	}
 	return [...latest.values()];
+}
+
+/**
+ * Claim an episode's once-only base-branch repair (issue #1489). Conditional on
+ * `repair_claimed_at IS NULL` and on the episode still standing unresolved, so of
+ * every caller exactly one wins — `true` only for that one.
+ */
+export async function claimEpisodeRepair(episodeId: string): Promise<boolean> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({ repairClaimedAt: new Date() })
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.repairClaimedAt),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/** Record the repair card an episode's claim filed, and the task its Implementation runs as. */
+export async function recordEpisodeRepair(
+	episodeId: string,
+	repair: { workItemId: string; taskId: string },
+): Promise<void> {
+	await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({ repairWorkItemId: repair.workItemId, repairTaskId: repair.taskId })
+		.where(eq(sharedCheckFailureEpisodes.id, episodeId));
+}
+
+/**
+ * Whether `taskId` is the repair task of an episode of this repository that is
+ * unresolved, or was resolved at or after `resolvedAfter` — the WIP limit's
+ * exemption (issue #1489). The grace after resolution covers a repair whose
+ * episode resolved while its Implementation was still waiting to start.
+ */
+export async function isSharedCheckRepairTask(
+	projectId: string,
+	repository: string,
+	taskId: string,
+	resolvedAfter: Date,
+): Promise<boolean> {
+	const [row] = await getDb()
+		.select({ id: sharedCheckFailureEpisodes.id })
+		.from(sharedCheckFailureEpisodes)
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.projectId, projectId),
+				eq(sharedCheckFailureEpisodes.repository, repository),
+				eq(sharedCheckFailureEpisodes.repairTaskId, taskId),
+				or(
+					isNull(sharedCheckFailureEpisodes.resolvedAt),
+					gte(sharedCheckFailureEpisodes.resolvedAt, resolvedAfter),
+				),
+			),
+		)
+		.limit(1);
+	return row !== undefined;
+}
+
+/**
+ * The repair tasks of the standing episodes of `checks` (unresolved, opened after
+ * `openedAfter`) that have filed one — read by the approved-head policy so the
+ * repair's own pull request is never absorbed into the episode it repairs
+ * (issue #1489).
+ */
+export async function findStandingEpisodeRepairTasks(
+	projectId: string,
+	repository: string,
+	checks: readonly string[],
+	openedAfter: Date,
+): Promise<{ checkName: string; repairTaskId: string }[]> {
+	if (checks.length === 0) return [];
+	const rows = await getDb()
+		.select({
+			checkName: sharedCheckFailureEpisodes.checkName,
+			repairTaskId: sharedCheckFailureEpisodes.repairTaskId,
+		})
+		.from(sharedCheckFailureEpisodes)
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.projectId, projectId),
+				eq(sharedCheckFailureEpisodes.repository, repository),
+				inArray(sharedCheckFailureEpisodes.checkName, [...checks]),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				gt(sharedCheckFailureEpisodes.openedAt, openedAfter),
+				isNotNull(sharedCheckFailureEpisodes.repairTaskId),
+			),
+		);
+	return rows.flatMap(({ checkName, repairTaskId }) =>
+		repairTaskId ? [{ checkName, repairTaskId }] : [],
+	);
 }

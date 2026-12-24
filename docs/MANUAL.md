@@ -1164,7 +1164,9 @@ than how many runs happen at once (issue #1185). Only a ticket's **start** is he
 back: its Planning, or its Implementation when it never ran Planning. Every later
 phase of a ticket already in flight, and every pull-request-driven phase — Review,
 Respond-to-review, Respond-to-CI, Resolve-conflicts, merge automation — runs
-regardless, so a ticket can always get the job that finishes it. A held start shows
+regardless, so a ticket can always get the job that finishes it. One start is never
+held back: the **base-branch repair** SWARM files itself for a shared check failure
+(issue #1489, below), since every affected pull request is waiting on it. A held start shows
 in the Queue as *waiting for a free WIP slot in its repository*, with a deferred run
 whose reason names the tickets holding the slots, and starts by itself once one
 frees. A ticket stops counting when its **pull request is merged or closed**, its
@@ -1818,7 +1820,9 @@ attempt for a run when all of these hold:
   failing on several pull requests* (a shared check failure, issue #1464). Each
   of these records its own failure diagnosis (`approved-head-needs-operator`,
   `ci-fix-attempts-exhausted`, `shared-check-failure`), and no leg of the sweep ever attempts it: it
-  already says what a person must do (issue #1462). **Retry now** on an
+  already says what a person must do (issue #1462). A shared check failure is
+  still never attempted by Resolve problem, but when SWARM's CI agent blamed the
+  base branch SWARM repairs it itself with its own repair card (issue #1489). **Retry now** on an
   *Approved head needs the operator* run is one of those things: it starts a
   fresh Respond-to-CI on the head's current failure, within the per-PR attempt
   cap (issue #1475);
@@ -1923,6 +1927,24 @@ a pull request when all of these hold:
   Resolve-conflicts. A head that already contains the base is refused as
   before. Only on repositories with `autoMerge`. A later red on that check is
   judged per pull request again.
+
+  When SWARM's CI agent blamed **the base branch** on at least one affected pull
+  request and the CI environment on none, SWARM also **repairs it itself**
+  (issue #1489): it files one card per shared failure, in the repository's
+  Ready column with the automation label, titled *Repair check … failing on the
+  base branch*. The card names the check, the failing tests, every affected pull
+  request with its head and the CI agent's diagnosis, the base branch's head, and
+  a hard rule: make the check pass by fixing the code or the test's correctness —
+  never skip, delete, `.only`/`.skip`, loosen assertions or raise timeouts merely
+  to pass. SWARM starts its Implementation at once, from the current base branch
+  and even while the repository is at its WIP limit. The fix then goes through
+  ordinary Review and the repository's required checks — nothing bypasses them —
+  and once it merges, the base advancing frees the affected pull requests as
+  described above. The repair's own pull request is never counted as one of the
+  shared failure's pull requests: if its checks fail, it is handled like any other
+  approved head. With `pipeline.requireAssignee` on, the card is created
+  unassigned, so assign it to start it. Nothing further happens if filing the card
+  fails (it is logged); a failed repair is handled like any other failed ticket.
 - the head is not an approval waiting for a person to merge it on a repository
   without `autoMerge`. Approved heads with `autoMerge` on, and heads not yet
   approved, both count.

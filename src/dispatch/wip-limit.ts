@@ -29,6 +29,14 @@
  * {@link rankAdmittedTicketDispatch} moves it up from the board rank to the one SCM
  * continuations hold — which is what lets the capacity every dispatch competes for
  * finish tickets before it starts new ones.
+ *
+ * One ticket is **exempt** ({@link isWipExemptTicket}, issue #1489): the base-branch
+ * repair SWARM files for a shared check failure episode
+ * (`./shared-check-failure.ts`). Every affected pull request waits on it, and a
+ * repository at its limit is exactly the one whose approved work cannot merge, so
+ * its Implementation — a never-planned ticket's start — never asks for a slot. The
+ * exemption is keyed on the task recorded on the episode, while the episode is
+ * unresolved or resolved within {@link SHARED_CHECK_REPAIR_EXEMPTION_GRACE_MS}.
  */
 
 import { findProjectRepository, resolveWipLimit } from '../config/project-repository.js';
@@ -42,6 +50,7 @@ import {
 	findProjectByIdFromDb,
 	findProjectRecordByIdFromDb,
 } from '../db/repositories/projectsRepository.js';
+import { isSharedCheckRepairTask } from '../db/repositories/sharedCheckFailuresRepository.js';
 import {
 	countWipSlots,
 	type ReserveWipSlotResult,
@@ -100,6 +109,38 @@ export async function admitTicket(
 			url: trigger.workItem.url,
 		},
 	});
+}
+
+/** How long after its episode resolved a repair task stays exempt from the WIP limit. */
+export const SHARED_CHECK_REPAIR_EXEMPTION_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a board-driven phase's ticket is exempt from the WIP limit — today only a
+ * shared check failure's base-branch repair starting Implementation (issue #1489;
+ * see the module header). A failed read is no exemption: the ticket asks for a slot
+ * as any other would.
+ */
+export async function isWipExemptTicket(
+	project: ProjectConfig,
+	trigger: BoardTriggerResult,
+): Promise<boolean> {
+	if (trigger.phase !== 'implementation') return false;
+	try {
+		return await isSharedCheckRepairTask(
+			project.id,
+			project.repo,
+			trigger.taskId,
+			new Date(Date.now() - SHARED_CHECK_REPAIR_EXEMPTION_GRACE_MS),
+		);
+	} catch (err) {
+		logger.warn('wip-limit: could not read whether the ticket is a repair — admitting as usual', {
+			projectId: project.id,
+			repository: project.repo,
+			taskId: trigger.taskId,
+			error: describeError(err),
+		});
+		return false;
+	}
 }
 
 /**
