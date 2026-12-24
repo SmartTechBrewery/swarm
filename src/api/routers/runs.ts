@@ -63,6 +63,10 @@ import {
 	WORKER_UPDATE_RUN_PHASE,
 } from '../../db/repositories/runsRepository.js';
 import {
+	listSharedCheckReportEpisodeIds,
+	readEpisodeRepairs,
+} from '../../db/repositories/sharedCheckFailuresRepository.js';
+import {
 	listStalledDismissals,
 	recordStalledDismissal,
 } from '../../db/repositories/stalledDismissalsRepository.js';
@@ -115,6 +119,10 @@ import {
 import { dropCheckoutContinuation, reconstructRetryJob } from '../../dispatch/retry-payload.js';
 import { awaitsReviewRecheck } from '../../dispatch/review-recheck-wait.js';
 import { RunResetError, type RunResetRefusal, resetRun } from '../../dispatch/run-reset.js';
+import {
+	type SharedCheckRepair,
+	sharedCheckRepairOf,
+} from '../../dispatch/shared-check-repair-state.js';
 import { releasePutBackTicketSlot } from '../../dispatch/wip-limit.js';
 import {
 	itemLivenessPolicyFor,
@@ -1594,6 +1602,34 @@ export function resolveProblemTicketOf(run: {
 }
 
 /**
+ * The base-branch repair of the shared-check-failure episode a report run belongs
+ * to (issue #1493), read from the episode row and its repair task's runs
+ * (`sharedCheckRepairOf`) — never from the board. `null` for every other run, for a
+ * report written before its diagnosis named the episode, and when the read fails:
+ * the detail page then shows the report without the repair line rather than
+ * failing to load.
+ */
+export async function resolveSharedCheckRepair(run: {
+	id: string;
+	failureDiagnosis: { kind: string; episodeId?: string } | null;
+}): Promise<SharedCheckRepair | null> {
+	const episodeId =
+		run.failureDiagnosis?.kind === 'shared-check-failure' ? run.failureDiagnosis.episodeId : null;
+	if (!episodeId) return null;
+	try {
+		const record = (await readEpisodeRepairs([episodeId])).get(episodeId);
+		return record ? sharedCheckRepairOf(record) : null;
+	} catch (error) {
+		logger.warn('runs.getById: shared check repair lookup failed; reporting none', {
+			runId: run.id,
+			episodeId,
+			error: describeError(error),
+		});
+		return null;
+	}
+}
+
+/**
  * Resolve the run's recorded late-result machine, or `null` for every run that was
  * not settled with a late result. A failed lookup degrades to a null name rather
  * than failing the page.
@@ -2364,7 +2400,7 @@ async function loadWipUsage(
 		new Map(records.map((record) => [record.id, scopeProjectToRepository(record)])),
 		'runs.wip',
 	);
-	return entries.map((entry) => ({
+	const linked = entries.map((entry) => ({
 		...entry,
 		tickets: entry.tickets.map((ticket) => {
 			const pullRequestUrl = ticket.prNumber ? resolve(entry.projectId) : null;
@@ -2373,6 +2409,43 @@ async function loadWipUsage(
 				: ticket;
 		}),
 	}));
+	return await withSharedCheckRepairs(linked);
+}
+
+/**
+ * Fold the base-branch repair (issue #1493) onto each `waiting-on-operator` holder
+ * whose latest run is a shared check failure's report, so the panel's reason says a
+ * repair is under way rather than only that a run failed. Two reads for the whole
+ * panel, made only when it holds a waiting holder; best-effort — a failed read
+ * leaves the entries as they were.
+ */
+async function withSharedCheckRepairs(entries: WipUsageEntry[]): Promise<WipUsageEntry[]> {
+	const runIds = entries.flatMap((entry) =>
+		entry.tickets.flatMap((ticket) =>
+			ticket.state === 'waiting-on-operator' && ticket.latestRunId ? [ticket.latestRunId] : [],
+		),
+	);
+	if (runIds.length === 0) return entries;
+	try {
+		const episodeByRun = await listSharedCheckReportEpisodeIds(runIds);
+		if (episodeByRun.size === 0) return entries;
+		const repairs = await readEpisodeRepairs([...new Set(episodeByRun.values())]);
+		return entries.map((entry) => ({
+			...entry,
+			tickets: entry.tickets.map((ticket) => {
+				const episodeId = ticket.latestRunId ? episodeByRun.get(ticket.latestRunId) : undefined;
+				const record = episodeId ? repairs.get(episodeId) : undefined;
+				return record && ticket.state === 'waiting-on-operator'
+					? { ...ticket, sharedCheckRepair: sharedCheckRepairOf(record) }
+					: ticket;
+			}),
+		}));
+	} catch (error) {
+		logger.warn('runs.wip: shared check repair lookup failed; listing holders without it', {
+			error: describeError(error),
+		});
+		return entries;
+	}
 }
 
 /**
@@ -2498,6 +2571,8 @@ const runReadProcedures = {
 				resolveProblemAttempts: await listResolveProblemAttempts(run.id),
 				// A ticket attempt's stuck ticket (issue #1428), from its own stored job.
 				resolveProblemTicket: resolveProblemTicketOf(run),
+				// A shared check failure report's base-branch repair (issue #1493).
+				sharedCheckRepair: await resolveSharedCheckRepair(run),
 			};
 		}),
 

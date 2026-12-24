@@ -1207,7 +1207,10 @@ or the slot it holds when it never ran), the ticket also says what the attempt
 concluded — queued, running, resolved it, diagnosed it and handed it to a person
 (issue #1462), or could not resolve it, the last two with the attempt's own
 message — and links the attempt run (issue #1428). An attempt on an earlier run or
-an earlier slot is a past situation and is not shown. A Review abandoned while
+an earlier slot is a past situation and is not shown. A ticket whose latest run is a
+[shared check failure](#the-resolve-problem-phase)'s report also shows that shared
+failure's base-branch repair — none, in progress (linking the repair card and pull
+request), merged, or exhausted once SWARM ran out of repair attempts (issue #1493). A Review abandoned while
 the head's CI was still running is not one of these (issue #1203): the completed-checks
 event starts Review by itself, so the ticket shows as waiting on the pipeline —
 "Waiting for CI — Review starts when the checks finish" — and reads as stalled only if
@@ -1974,6 +1977,18 @@ a pull request when all of these hold:
   credentials), or the CI agent named no cause or did not blame the base branch —
   together with what SWARM tried, the check re-runs it requested on the affected
   pull requests and its CI agent's diagnoses.
+
+  The dashboard shows where that repair stands (issue #1493), on the report run's
+  *One check is failing on several pull requests* diagnosis and on its ticket in
+  **Tickets in progress**: **No repair** (the diagnoses did not blame the base
+  branch, or filing the first card failed), **Repair in progress**, with links to
+  the repair card and its pull request once SWARM has recorded them (also while a
+  retry's card is being filed), **Repair merged** once the repair's pull request
+  merged — by merge automation or by hand — or **Repair exhausted** once the last
+  attempt failed too and SWARM stopped repairing: the base branch needs a person,
+  and the last attempt's card and pull request stay linked. It is read from SWARM's
+  own record of the shared failure and the repair's runs, never from the board, and
+  a report written before this shows no repair line.
 - the head is not an approval waiting for a person to merge it on a repository
   without `autoMerge`. Approved heads with `autoMerge` on, and heads not yet
   approved, both count.

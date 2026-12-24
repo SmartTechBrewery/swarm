@@ -127,6 +127,83 @@ describe('FailureDiagnosisCallout (issue #269)', () => {
 
 		expect(container.firstChild).toBeNull();
 	});
+
+	describe('shared check failure repair (issue #1493)', () => {
+		const REPORT = {
+			kind: 'shared-check-failure' as const,
+			title: 'One check is failing on several pull requests',
+			message: 'Check Verify fails on several approved pull requests at once (#10, #11).',
+			recovery: 'Fix or de-flake the check on the base branch.',
+			episodeId: 'episode-1',
+		};
+
+		it('shows a repair in progress with links to its card and pull request', () => {
+			render(
+				<FailureDiagnosisCallout
+					diagnosis={REPORT}
+					sharedCheckRepair={{
+						state: 'in-progress',
+						workItemUrl: 'https://github.com/acme/widgets/issues/1500',
+						prUrl: 'https://github.com/acme/widgets/pull/1501',
+					}}
+				/>,
+			);
+
+			expect(screen.getByText('Repair in progress')).toBeDefined();
+			expect(screen.getByText(/repairing this check on the base branch/i)).toBeDefined();
+			expect(screen.getByRole('link', { name: /repair card/i }).getAttribute('href')).toBe(
+				'https://github.com/acme/widgets/issues/1500',
+			);
+			expect(screen.getByRole('link', { name: /repair pull request/i }).getAttribute('href')).toBe(
+				'https://github.com/acme/widgets/pull/1501',
+			);
+		});
+
+		it('shows a merged repair and a report with no repair', () => {
+			const { rerender } = render(
+				<FailureDiagnosisCallout diagnosis={REPORT} sharedCheckRepair={{ state: 'merged' }} />,
+			);
+			expect(screen.getByText('Repair merged')).toBeDefined();
+			expect(screen.queryByRole('link')).toBeNull();
+
+			rerender(
+				<FailureDiagnosisCallout diagnosis={REPORT} sharedCheckRepair={{ state: 'none' }} />,
+			);
+			expect(screen.getByText('No repair')).toBeDefined();
+		});
+
+		it('shows an exhausted repair as needing a person, with the last attempt linked', () => {
+			render(
+				<FailureDiagnosisCallout
+					diagnosis={REPORT}
+					sharedCheckRepair={{
+						state: 'exhausted',
+						prUrl: 'https://github.com/acme/widgets/pull/1503',
+					}}
+				/>,
+			);
+			expect(screen.getByText('Repair exhausted')).toBeDefined();
+			expect(screen.getByText(/ran out of repair attempts/)).toBeDefined();
+			expect(screen.getByRole('link').getAttribute('href')).toBe(
+				'https://github.com/acme/widgets/pull/1503',
+			);
+		});
+
+		it('shows no repair line when the server returned none, or on another diagnosis', () => {
+			const { rerender } = render(
+				<FailureDiagnosisCallout diagnosis={REPORT} sharedCheckRepair={null} />,
+			);
+			expect(screen.queryByTestId('shared-check-repair')).toBeNull();
+
+			rerender(
+				<FailureDiagnosisCallout
+					diagnosis={{ ...REPORT, kind: 'user-terminated' }}
+					sharedCheckRepair={{ state: 'in-progress' }}
+				/>,
+			);
+			expect(screen.queryByTestId('shared-check-repair')).toBeNull();
+		});
+	});
 });
 
 describe('ReviewCapCallout (issue #242)', () => {

@@ -22,6 +22,7 @@ import { type LiveOutputEvent, LiveOutputViewer } from '@/components/runs/live-o
 import { LogViewer } from '@/components/runs/log-viewer.js';
 import { type RunAttempt, RunAttemptsTimeline } from '@/components/runs/run-attempts.js';
 import { RunStatusBadge } from '@/components/runs/run-status-badge.js';
+import { SharedCheckRepairLine } from '@/components/runs/shared-check-repair.js';
 import { buttonClass } from '@/components/ui/button.js';
 import { Modal, ModalFooter } from '@/components/ui/modal.js';
 import {
@@ -82,7 +83,13 @@ import {
 } from '@/lib/run-terminate.js';
 import { trpc, trpcClient } from '@/lib/trpc.js';
 import { parseWorkItemRef, workItemLabel } from '@/lib/work-item.js';
-import type { AgentUsage, FailureDiagnosis, PendingRunRequest, RunRow } from '@/types/runs.js';
+import type {
+	AgentUsage,
+	FailureDiagnosis,
+	PendingRunRequest,
+	RunRow,
+	SharedCheckRepair,
+} from '@/types/runs.js';
 // Shared model catalog — the single source of truth (`src/harness/models.ts`), so
 // the retry override dropdowns stay in lockstep with the config UI (issue #180).
 import type { AgentCli } from '../../../../src/harness/agent-cli.js';
@@ -1735,7 +1742,14 @@ interface ReviewCapCalloutProps {
  * technical error remains in the following callout, so operators can act on
  * the diagnosis without losing the provider or harness detail.
  */
-export function FailureDiagnosisCallout({ diagnosis }: { diagnosis: FailureDiagnosis | null }) {
+export function FailureDiagnosisCallout({
+	diagnosis,
+	sharedCheckRepair,
+}: {
+	diagnosis: FailureDiagnosis | null;
+	/** A shared check failure report's base-branch repair (issue #1493), when the server read one. */
+	sharedCheckRepair?: SharedCheckRepair | null;
+}) {
 	if (!diagnosis) return null;
 
 	return (
@@ -1745,6 +1759,11 @@ export function FailureDiagnosisCallout({ diagnosis }: { diagnosis: FailureDiagn
 				<h3 className="text-xs font-semibold text-amber-200">{diagnosis.title}</h3>
 				<p className="text-xs text-amber-200/70 mt-1">{diagnosis.message}</p>
 				<p className="text-xs text-amber-200/70 mt-2">Recommended recovery: {diagnosis.recovery}</p>
+				{diagnosis.kind === 'shared-check-failure' && sharedCheckRepair && (
+					<div className="mt-2">
+						<SharedCheckRepairLine repair={sharedCheckRepair} />
+					</div>
+				)}
 			</div>
 		</div>
 	);
@@ -2419,7 +2438,10 @@ function RunStatusCallout({ run, onResetSuccess }: RunStatusCalloutProps) {
 		case 'failed':
 			return (
 				<>
-					<FailureDiagnosisCallout diagnosis={run.failureDiagnosis} />
+					<FailureDiagnosisCallout
+						diagnosis={run.failureDiagnosis}
+						sharedCheckRepair={run.sharedCheckRepair}
+					/>
 					{run.error && maintenance && <MaintenanceFailureCallout run={run} error={run.error} />}
 					{run.error && !maintenance && (
 						<PipelineFailureCallout run={run} error={run.error} onResetSuccess={onResetSuccess} />
