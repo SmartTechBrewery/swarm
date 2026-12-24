@@ -1901,8 +1901,12 @@ a pull request when all of these hold:
   check, judged unrelated by SWARM's CI agent, failing on two or more open
   approved pull requests of the repository within 24 hours. SWARM reports that
   once — one failed run titled *One check is failing on several pull requests*,
-  naming the check, every affected pull request and head, and where the
-  provider reports them the runners the failed attempts ran on — and, for 24
+  naming the check, every affected pull request and head, where the
+  provider reports them the runners the failed attempts ran on, and what
+  SWARM's CI agent recorded when it settled each head `no-fix` (issue #1488):
+  the cause it attributed the failure to (the base branch, the CI environment,
+  a flaky check, or the pull request itself), the failing tests it named and an
+  excerpt of its diagnosis — and, for 24
   hours from then, stops re-running those pull requests' checks, writes no
   per-pull-request notice or comment, and makes no Resolve problem attempt on
   them. Fix or de-flake the check on the base branch, or re-run a pull

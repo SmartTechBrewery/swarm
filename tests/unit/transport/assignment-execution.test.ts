@@ -980,6 +980,28 @@ describe('runAssignmentDbFree', () => {
 		expect(sink.sent.at(-1)).toMatchObject({ status: 'succeeded', ciOutcome: 'no-fix' });
 	});
 
+	it('reports a no-fix run’s diagnosis so the control plane can record it (issue #1488)', async () => {
+		const sink = recordingSink();
+		const ciDiagnosis = {
+			headSha: 'deadbeef',
+			cause: 'base-branch' as const,
+			summary: 'The base branch is red.',
+			failingTests: ['tests/unit/a.test.ts'],
+		};
+		const runPhase = vi.fn(async () => ({
+			agent: agentResult(),
+			ciOutcome: 'no-fix' as const,
+			ciDiagnosis,
+		}));
+
+		await runAssignmentDbFree(ciAssignment(), sink, {
+			...RUN_OPTIONS,
+			deps: depsWith(runPhase),
+		});
+
+		expect(sink.sent.at(-1)).toMatchObject({ status: 'succeeded', ciDiagnosis });
+	});
+
 	// Issue #1117: merge automation's worker-side branch update runs here, on the
 	// worker holding the checkout, and its result rides back on the frame.
 	it('runs a catch-up assignment as one and reports its branch-update result', async () => {
@@ -1027,6 +1049,7 @@ describe('runAssignmentDbFree', () => {
 		);
 
 		expect(sink.sent.at(-1)?.ciOutcome).toBeUndefined();
+		expect(sink.sent.at(-1)?.ciDiagnosis).toBeUndefined();
 	});
 
 	it('reports a Review run’s fold-in declaration so the control plane can record it (issue #953)', async () => {

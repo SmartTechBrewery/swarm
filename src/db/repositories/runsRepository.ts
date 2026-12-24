@@ -48,6 +48,7 @@ import type { ReviewAutomationOutcome, ReviewVerdict } from '../../pipeline/revi
 import { BOARD_DRIVEN_PHASES } from '../../pm/pipeline.js';
 import type { CancellationOrigin } from '../../queue/cancellation.js';
 import type { SwarmJob } from '../../queue/jobs.js';
+import type { CiDiagnosis } from '../../scm/ci-diagnosis.js';
 import type { ReviewAbsorbed } from '../../scm/delivery.js';
 import type { TriggerPhase } from '../../triggers/types.js';
 import {
@@ -619,6 +620,11 @@ export interface CompleteRunInput {
 	 */
 	resolveProblemOutcome?: ResolveProblemOutcome;
 	/**
+	 * What a completed Respond-to-CI `no-fix` run found (issue #1488). Set only by
+	 * that settle; omitted (left as-is) for every other phase and settle.
+	 */
+	ciDiagnosis?: CiDiagnosis;
+	/**
 	 * The PR this run *produced*, as reported in its phase result — the PR half of
 	 * the worker→PR attribution record (ADR-004 §4, issue #398). Set only by a
 	 * PR-producing phase (Implementation); omitted (left as-is) for every other
@@ -716,6 +722,7 @@ async function completeRunIn(
 			reviewAutomationOutcome: input.reviewAutomationOutcome,
 			reviewAbsorbed: input.reviewAbsorbed,
 			resolveProblemOutcome: input.resolveProblemOutcome,
+			ciDiagnosis: input.ciDiagnosis,
 			producedPrUrl: input.producedPrUrl,
 			// Spread rather than assigned so an omitted `recovery` still leaves the
 			// column untouched, while a supplied one goes through the sticky-key merge
@@ -844,6 +851,8 @@ async function resetRunRowToRunning(
 			// Same for a Resolve problem attempt's outcome (issue #1462): a retry
 			// re-records it once it settles `completed` again.
 			resolveProblemOutcome: null,
+			// Same for a Respond-to-CI attempt's diagnosis (issue #1488).
+			ciDiagnosis: null,
 			// Same for merge-automation state (issue #278): a re-run Review that
 			// approves again starts a fresh outcome generation rather than showing
 			// a previous attempt's stale merge status while it re-submits.
@@ -1813,6 +1822,39 @@ export async function getCompletedReviewRunForOrdinal(
 		.orderBy(desc(runs.completedAt), desc(runs.startedAt))
 		.limit(1);
 	return rows[0];
+}
+
+/**
+ * What SWARM's CI agent found on one pull-request head (issue #1488): the
+ * `ci_diagnosis` of the newest *completed* Respond-to-CI run of that pull request
+ * dispatched on `headSha`, or `undefined` when none recorded one. Read by the
+ * once-only shared-check-failure report. Keyed on `(project, repository, pull
+ * request)` like {@link getLatestCompletedReviewRunForPullRequest}; no index of its
+ * own, since `idx_runs_project_id` and the pull request narrow it to a handful of rows.
+ */
+export async function findCiDiagnosisForHead(
+	projectId: string,
+	repository: string,
+	prNumber: string,
+	headSha: string,
+): Promise<CiDiagnosis | undefined> {
+	const rows = await getDb()
+		.select({ ciDiagnosis: runs.ciDiagnosis })
+		.from(runs)
+		.where(
+			and(
+				eq(runs.kind, PIPELINE_RUN_KIND),
+				eq(runs.projectId, projectId),
+				eq(runs.repository, repository),
+				eq(runs.prNumber, prNumber),
+				eq(runs.phase, 'respond-to-ci'),
+				eq(runs.status, 'completed'),
+				sql`${runs.ciDiagnosis}->>'headSha' = ${headSha}`,
+			),
+		)
+		.orderBy(desc(runs.completedAt), desc(runs.startedAt))
+		.limit(1);
+	return rows[0]?.ciDiagnosis ?? undefined;
 }
 
 /**

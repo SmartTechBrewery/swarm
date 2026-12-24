@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { AgentCli, AgentCliResult } from '../harness/agent-cli.js';
 import { logger } from '../lib/logger.js';
+import { boundFailingTests, CI_FAILURE_CAUSES } from './ci-diagnosis.js';
 import {
 	PULL_REQUEST_CONTEXT_FILENAME,
 	type PullRequestContext,
@@ -503,6 +504,17 @@ export const CiResponseHandoffSchema = z.object({
 	body: z.string().min(1),
 	commitSubject: z.string().min(1).max(200).optional(),
 	verification: z.array(VerificationSchema).default([]),
+	// The structured half of a `no-fix` diagnosis (issue #1488), recorded on the run
+	// row. Optional, so an older agent's or a resumed run's hand-off still validates,
+	// and lenient, so a malformed diagnosis never fails the run it describes: a cause
+	// outside the vocabulary (or a non-string) reads as none, and `failingTests` is
+	// cut to what a diagnosis carries (`boundFailingTests`) — a non-array reads as none.
+	cause: z.enum(CI_FAILURE_CAUSES).optional().catch(undefined),
+	failingTests: z
+		.array(z.unknown())
+		.optional()
+		.catch(undefined)
+		.transform((names) => (names === undefined ? undefined : boundFailingTests(names))),
 });
 
 /**

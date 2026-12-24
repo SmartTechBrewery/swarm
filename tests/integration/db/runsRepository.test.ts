@@ -27,6 +27,7 @@ import {
 	failStaleRunningRuns,
 	findApprovedReviewRunForRearm,
 	findBoardItemIdForTask,
+	findCiDiagnosisForHead,
 	findPullRequestProducerWorkerId,
 	findStoredCommitSubject,
 	findStoredPullRequestUrl,
@@ -2121,6 +2122,70 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 			await reviewRun('42', 1, { repository: OTHER_REPO });
 
 			expect(await getCompletedReviewRunForOrdinal(PROJECT_ID, REPO, '42', 1)).toBeUndefined();
+		});
+	});
+
+	describe('findCiDiagnosisForHead (issue #1488)', () => {
+		const diagnosis = (headSha: string, summary = 'The base branch is red.') => ({
+			headSha,
+			cause: 'base-branch' as const,
+			summary,
+			failingTests: ['tests/unit/a.test.ts'],
+		});
+
+		/** A settled Respond-to-CI (or other-phase) run of `prNumber` recording `ciDiagnosis`. */
+		async function ciRun(
+			prNumber: string,
+			ciDiagnosis: ReturnType<typeof diagnosis>,
+			overrides: {
+				repository?: string;
+				phase?: 'respond-to-ci' | 'review';
+				status?: 'completed' | 'failed';
+				completedAt?: string;
+			} = {},
+		): Promise<string> {
+			const id = await createRun({
+				projectId: PROJECT_ID,
+				repository: overrides.repository ?? REPO,
+				taskId: `${prNumber}-ci`,
+				phase: overrides.phase ?? 'respond-to-ci',
+				prNumber,
+			});
+			await completeRun(id, { status: overrides.status ?? 'completed', ciDiagnosis });
+			if (overrides.completedAt) {
+				await getDb()
+					.update(runs)
+					.set({ completedAt: new Date(overrides.completedAt) })
+					.where(eq(runs.id, id));
+			}
+			return id;
+		}
+
+		it("returns the newest completed Respond-to-CI run's diagnosis for the head", async () => {
+			await ciRun('42', diagnosis('h1', 'older'), { completedAt: '2026-01-01T00:00:00.000Z' });
+			await ciRun('42', diagnosis('h1', 'newer'), { completedAt: '2026-01-02T00:00:00.000Z' });
+
+			expect(await findCiDiagnosisForHead(PROJECT_ID, REPO, '42', 'h1')).toEqual(
+				diagnosis('h1', 'newer'),
+			);
+		});
+
+		it('ignores other heads, pull requests, repositories, phases and non-completed runs', async () => {
+			await ciRun('42', diagnosis('h2'));
+			await ciRun('43', diagnosis('h1'));
+			await ciRun('42', diagnosis('h1'), { repository: OTHER_REPO });
+			await ciRun('42', diagnosis('h1'), { phase: 'review' });
+			await ciRun('42', diagnosis('h1'), { status: 'failed' });
+
+			expect(await findCiDiagnosisForHead(PROJECT_ID, REPO, '42', 'h1')).toBeUndefined();
+		});
+
+		it('is cleared when the run is reset for a retry', async () => {
+			const id = await ciRun('42', diagnosis('h1'));
+			await resetRunToRunning(id);
+
+			const [row] = await getDb().select().from(runs).where(eq(runs.id, id));
+			expect(row?.ciDiagnosis).toBeNull();
 		});
 	});
 

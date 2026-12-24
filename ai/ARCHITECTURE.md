@@ -1219,6 +1219,34 @@ head is handled in its own try/catch, and the sweep guards the call as well, so
 the pass and its red-base report never fail on it. Resolving the episode is also
 what lets a new red on that check be judged per head again.
 
+**The report states what SWARM's CI agent found (issue #1488, shared failure
+repair 1/6).** Respond-to-CI's hand-off (`CiResponseHandoffSchema`,
+`src/scm/delivery.ts`) gained two optional fields a `no-fix` fills in: `cause`,
+one of `CI_FAILURE_CAUSES` — `pull-request`, `base-branch` (the failure
+reproduces on the base branch without this diff), `environment`, `flaky` — and
+`failingTests`. Both stay optional so an older agent's or a resumed run's
+hand-off still validates, and both are lenient so a malformed diagnosis never
+fails the `no-fix` run it describes: a cause outside the vocabulary reads as
+none (`null`), and `boundFailingTests` drops blank names, truncates each to
+`CI_FAILING_TEST_NAME_MAX` (500) and keeps the first `CI_FAILING_TESTS_MAX` (50). A `no-fix` run returns
+`ciDiagnosis` (`CiDiagnosisSchema`, `src/scm/ci-diagnosis.ts`: the dispatched
+`headSha`, `cause` or `null`, the PR explanation truncated to
+`CI_DIAGNOSIS_SUMMARY_MAX` (4000) and `failingTests` or `[]`) beside `ciOutcome`;
+it travels like `ciOutcome` — `PhaseRunResult`, the result frame's optional
+`ciDiagnosis` (additive, no protocol bump), `adaptResultToPhaseRun` — and the
+completed settle writes it to `runs.ci_diagnosis` (jsonb, migration `0105`,
+cleared by `resetRunToRunning`). `findCiDiagnosisForHead` reads the newest
+completed Respond-to-CI run of a pull request whose diagnosis names the head.
+`reportSharedCheckFailure` reads it for each affected head (a failed read drops
+that head, best-effort) and `summarizeSharedDiagnoses` appends to the report run's
+`error` and the `logger.error` context (`diagnoses`) the attributed cause — one
+sentence when every stated cause agrees, per pull request otherwise — up to 10
+failing tests and an excerpt (600 characters) of the first head's explanation; no
+diagnosis leaves the report as it was. **Nothing acts on the cause yet**: the
+`no-fix` hand-back to Review, the approved-head re-run policy and the episode are
+unchanged, and the dashboard shows no new field — the later phases of #1488 build
+the base-branch repair on this record.
+
 **A provider that cannot update a branch has a SWARM worker do it (issue #1117,
 merge queue 3/3).** Bitbucket Cloud, gitlab.com and Azure DevOps Services answer
 `updatePullRequestBranch` with a declared `unsupported`, and the merge dispatch

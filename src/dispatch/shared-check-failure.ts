@@ -33,6 +33,10 @@
  * - **Runners.** The report names where each failed attempt ran, where the
  *   provider reports it (`describeFailedCheckAttempts`, issue #1468). Episodes are
  *   not split by runner: the contract offers no stable runner identity to key on.
+ * - **Diagnosis.** The report also states what SWARM's CI agent recorded on each
+ *   affected head when it settled `no-fix` (`runs.ci_diagnosis`, issue #1488): the
+ *   cause it attributed the failure to, the failing tests it named and an excerpt
+ *   of its explanation. Wording only — nothing acts on the cause yet.
  *
  * - **Base advanced (issue #1471, phase 2).** The base-branch-health sweep
  *   (`./base-branch-health.ts`) hands every pass's base head to
@@ -51,7 +55,7 @@
 
 import type { ProjectConfig } from '../config/schema.js';
 import { getApprovedHeadSlot } from '../db/repositories/reviewVerdictsRepository.js';
-import { createFailedRun } from '../db/repositories/runsRepository.js';
+import { createFailedRun, findCiDiagnosisForHead } from '../db/repositories/runsRepository.js';
 import {
 	type CheckFailureHeadKey,
 	type CheckFailureObservation,
@@ -69,6 +73,7 @@ import {
 import { describeError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import type { SwarmJob } from '../queue/jobs.js';
+import { type CiDiagnosis, type CiFailureCause, truncateText } from '../scm/ci-diagnosis.js';
 import type { CheckAttemptRunner, SCMProvider } from '../scm/types.js';
 import { operatorHandoffDiagnosis } from '../worker/failure-diagnosis.js';
 import type { MergeResumeResult } from '../worker/merge-automation.js';
@@ -136,6 +141,7 @@ export interface SharedCheckFailureDeps {
 	claimEpisodeReport: typeof claimEpisodeReport;
 	stampEpisodeBaseHead: typeof stampEpisodeBaseHead;
 	createFailedRun: typeof createFailedRun;
+	findCiDiagnosisForHead: typeof findCiDiagnosisForHead;
 }
 
 // Wrapped rather than referenced, so a suite that mocks either repository module
@@ -151,6 +157,8 @@ const defaultDeps: SharedCheckFailureDeps = {
 	claimEpisodeReport: (episodeId) => claimEpisodeReport(episodeId),
 	stampEpisodeBaseHead: (episodeId, baseHeadSha) => stampEpisodeBaseHead(episodeId, baseHeadSha),
 	createFailedRun: (input) => createFailedRun(input),
+	findCiDiagnosisForHead: (projectId, repository, prNumber, headSha) =>
+		findCiDiagnosisForHead(projectId, repository, prNumber, headSha),
 };
 
 export interface NoteAdjudicatedCheckFailuresInput {
@@ -296,6 +304,8 @@ async function reportSharedCheckFailure(
 ): Promise<void> {
 	const { project, prNumber } = input;
 	const runners = await describeSharedRunners(input, check, affected);
+	const diagnosed = await readSharedDiagnoses(input, affected, deps);
+	const diagnoses = summarizeSharedDiagnoses(diagnosed);
 	const prNumbers = affected.map((head) => head.prNumber);
 	logger.error('shared check failure: one check fails on several approved pull requests', {
 		projectId: project.id,
@@ -303,6 +313,7 @@ async function reportSharedCheckFailure(
 		check,
 		pullRequests: affected.map((head) => ({ prNumber: head.prNumber, headSha: head.headSha })),
 		...(runners ? { runners } : {}),
+		...(diagnoses ? { diagnoses } : {}),
 	});
 
 	const heads = affected.map((head) => `#${head.prNumber} (${head.headSha})`).join(', ');
@@ -325,7 +336,8 @@ async function reportSharedCheckFailure(
 				`Shared check failure: check ${check} fails on ${affected.length} approved pull ` +
 				`requests in ${project.repo} at once: ${heads}. SWARM's CI agent judged it unrelated ` +
 				'to each of them, so SWARM reported it once here and stopped re-running it and ' +
-				`notifying on those pull requests.${runners ? ` ${runners}` : ''} Fix or de-flake the ` +
+				`notifying on those pull requests.${runners ? ` ${runners}` : ''}` +
+				`${diagnoses ? ` ${diagnoses}` : ''} Fix or de-flake the ` +
 				"check on the base branch, or re-run a pull request's checks by hand — SWARM merges " +
 				'an approved head once its checks pass.',
 		});
@@ -336,6 +348,92 @@ async function reportSharedCheckFailure(
 			error: describeError(err),
 		});
 	}
+}
+
+/**
+ * What SWARM's CI agent recorded on each affected head (issue #1488), in the
+ * affected heads' order. A read that throws drops that head's diagnosis, on the
+ * report's best-effort posture.
+ */
+async function readSharedDiagnoses(
+	input: NoteAdjudicatedCheckFailuresInput,
+	affected: readonly AffectedHead[],
+	deps: SharedCheckFailureDeps,
+): Promise<{ head: AffectedHead; diagnosis: CiDiagnosis }[]> {
+	const { project } = input;
+	const perHead: { head: AffectedHead; diagnosis: CiDiagnosis }[] = [];
+	for (const head of affected) {
+		try {
+			const diagnosis = await deps.findCiDiagnosisForHead(
+				project.id,
+				project.repo,
+				head.prNumber,
+				head.headSha,
+			);
+			if (diagnosis) perHead.push({ head, diagnosis });
+		} catch (err) {
+			logger.warn("shared check failure: could not read the CI agent's diagnosis", {
+				prNumber: head.prNumber,
+				headSha: head.headSha,
+				error: describeError(err),
+			});
+		}
+	}
+	return perHead;
+}
+
+/** The most failing tests the report names. */
+export const SHARED_DIAGNOSIS_TESTS_MAX = 10;
+
+/** The longest excerpt of the CI agent's explanation the report quotes. */
+export const SHARED_DIAGNOSIS_EXCERPT_MAX = 600;
+
+const CAUSE_WORDING: Record<CiFailureCause, string> = {
+	'pull-request': "the pull request's own changes",
+	'base-branch': 'the base branch',
+	environment: 'the CI environment',
+	flaky: 'a flaky check',
+};
+
+/**
+ * {@link readSharedDiagnoses}' wording, pure: the cause the CI agent attributed
+ * the failure to (one sentence when every stated cause agrees, else per pull
+ * request), the failing tests it named and an excerpt of its first explanation.
+ * `null` when no head has a diagnosis, which leaves the report as it was.
+ * Exported for tests.
+ */
+export function summarizeSharedDiagnoses(
+	perHead: readonly { head: AffectedHead; diagnosis: CiDiagnosis }[],
+): string | null {
+	const [first] = perHead;
+	if (!first) return null;
+	const sentences: string[] = [];
+	const withCause = perHead.filter(({ diagnosis }) => diagnosis.cause !== null);
+	const causes = new Set(withCause.map(({ diagnosis }) => diagnosis.cause));
+	const [onlyCause] = causes;
+	if (causes.size === 1 && onlyCause) {
+		sentences.push(
+			`SWARM's CI agent attributed it to ${CAUSE_WORDING[onlyCause]} on ` +
+				`${withCause.length === 1 ? 'one pull request' : `each of ${withCause.length} pull requests`}.`,
+		);
+	} else if (causes.size > 1) {
+		const list = withCause
+			.map(({ head, diagnosis }) => `#${head.prNumber}: ${diagnosis.cause}`)
+			.join('; ');
+		sentences.push(`SWARM's CI agent attributed it differently per pull request: ${list}.`);
+	}
+	const tests = [...new Set(perHead.flatMap(({ diagnosis }) => diagnosis.failingTests))];
+	if (tests.length > 0) {
+		const named = tests.slice(0, SHARED_DIAGNOSIS_TESTS_MAX).join(', ');
+		const more =
+			tests.length > SHARED_DIAGNOSIS_TESTS_MAX
+				? ` and ${tests.length - SHARED_DIAGNOSIS_TESTS_MAX} more`
+				: '';
+		sentences.push(`Failing tests: ${named}${more}.`);
+	}
+	const excerpt = truncateText(first.diagnosis.summary.trim(), SHARED_DIAGNOSIS_EXCERPT_MAX);
+	if (excerpt) sentences.push(`Its diagnosis on #${first.head.prNumber}: "${excerpt}"`);
+	return sentences.join(' ');
 }
 
 /**

@@ -209,6 +209,7 @@ import { priorityFor } from '../queue/producer.js';
 // Type-only: the push itself is injected through {@link ProcessJobDeps}, since the
 // control plane is the side holding worker sockets.
 import type { WorkerUpdatePushResult } from '../router/worker-update-dispatch.js';
+import type { CiDiagnosis } from '../scm/ci-diagnosis.js';
 import {
 	DeliveryDeferredError,
 	isUnretryableDeliveryFailure,
@@ -3021,6 +3022,13 @@ export interface PhaseRunResult {
 	 * already uses that name for a different union.
 	 */
 	ciOutcome?: RespondCiOutcome;
+	/**
+	 * What a Respond-to-CI `no-fix` run found (issue #1488): the cause it attributed
+	 * the failure to, the failing tests and its explanation, keyed on the dispatched
+	 * head. Persisted as `runs.ci_diagnosis`, which the shared-check-failure report
+	 * reads back; nothing acts on it at settle. Absent for every other run.
+	 */
+	ciDiagnosis?: CiDiagnosis;
 	/**
 	 * A Review run's fold-in declaration (issue #953): the split siblings whose
 	 * whole scope the reviewer traced through this pull request's diff. Persisted
@@ -6970,6 +6978,8 @@ async function processClaimedDispatch(
 				planningScope: result.planningScope,
 				...(completedHeadline ? { error: completedHeadline } : {}),
 				resolveProblemOutcome,
+				// Only a Respond-to-CI `no-fix` run reports a diagnosis (issue #1488).
+				ciDiagnosis: result.ciDiagnosis,
 			},
 			result.agent,
 		);

@@ -13,6 +13,7 @@ import {
 	checkpointInstructions,
 } from '@/pipeline/prompts/checkpoint.js';
 import { projectInstructionsSection } from '@/pipeline/prompts/custom-prompt.js';
+import { CI_FAILING_TESTS_MAX } from '@/scm/ci-diagnosis.js';
 import { HANDOFF_FILENAMES } from '@/scm/delivery.js';
 
 /** The hand-off file the CI-fix agent writes with its outcome (the phase's delivery contract). */
@@ -59,6 +60,11 @@ export function buildRespondToCiPrompt(
 		`Do not run \`git push origin ${prBranch}\` or \`gh pr comment ${prNumber} --repo ${repo}\`; GH_TOKEN is read-only context authentication and you must not run gh auth switch. Do NOT \`git add\`/commit the hand-off.`,
 		`5. Write "${RESPOND_CI_OUTCOME_FILENAME}" as JSON containing outcome (fixed or no-fix), body (the PR explanation), optional commitSubject when fixed, and verification [{command,outcome:"passed"}].`,
 		'The outcome strings are exactly `fixed` and `no-fix`.',
+		`On \`no-fix\`, also write \`cause\` — exactly one of these strings — and \`failingTests\`, an array of the failing test names or files (at most ${CI_FAILING_TESTS_MAX}, the most relevant first; empty if you cannot identify them):`,
+		"- `pull-request`: this pull request's changes cause the failure.",
+		"- `base-branch`: code or tests already on the base branch fail — the failure reproduces on the base branch without this pull request's changes.",
+		'- `environment`: the runner, the network, credentials, or a service outside the code.',
+		'- `flaky`: nondeterministic — passes on a re-run, with no identified cause.',
 		'',
 		...checkpointInstructions('respond-to-ci'),
 		'',
