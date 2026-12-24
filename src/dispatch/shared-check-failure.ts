@@ -355,7 +355,7 @@ export async function noteAdjudicatedCheckFailures(
 		const noRepair = repairWarranted(diagnosed.map(({ diagnosis }) => diagnosis))
 			? null
 			: summarizeNoRepairCause(diagnosed, affected, await readRerunCounts(input, affected, deps));
-		await reportSharedCheckFailure(input, check, affected, diagnosed, noRepair, deps);
+		await reportSharedCheckFailure(input, episode.id, check, affected, diagnosed, noRepair, deps);
 		await startSharedCheckRepair(input, episode.id, check, affected, diagnosed, deps);
 	}
 	return shared;
@@ -523,6 +523,7 @@ async function confirmOpenHeads(
  */
 async function reportSharedCheckFailure(
 	input: NoteAdjudicatedCheckFailuresInput,
+	episodeId: string,
 	check: string,
 	affected: readonly AffectedHead[],
 	diagnosed: readonly DiagnosedHead[],
@@ -558,6 +559,9 @@ async function reportSharedCheckFailure(
 				kind: 'shared-check-failure',
 				check,
 				prNumbers,
+				// Links the report to its episode, so the dashboard can show the
+				// episode's base-branch repair (issue #1493).
+				episodeId,
 			}),
 			error:
 				`Shared check failure: check ${check} fails on ${affected.length} approved pull ` +

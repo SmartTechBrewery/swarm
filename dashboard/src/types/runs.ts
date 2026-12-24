@@ -81,8 +81,22 @@ export const failureDiagnosisSchema = z.object({
 	title: z.string(),
 	message: z.string(),
 	recovery: z.string(),
+	/** `shared-check-failure` only: the episode the report belongs to (issue #1493). */
+	episodeId: z.string().optional(),
 });
 export type FailureDiagnosis = z.infer<typeof failureDiagnosisSchema>;
+
+/**
+ * Mirrors `SharedCheckRepairSchema` (`src/dispatch/shared-check-repair-state.ts`,
+ * issue #1493) — a shared check failure episode's base-branch repair, read by the
+ * server from the episode row and the repair task's runs, never from the board.
+ */
+export const sharedCheckRepairSchema = z.object({
+	state: z.enum(['none', 'in-progress', 'merged', 'exhausted']),
+	workItemUrl: z.string().optional(),
+	prUrl: z.string().optional(),
+});
+export type SharedCheckRepair = z.infer<typeof sharedCheckRepairSchema>;
 
 /**
  * Mirrors `CheckpointSchema` (`src/pipeline/checkpoint.ts`) — the Tier 2 hand-off
@@ -369,6 +383,11 @@ export const wipUsageEntrySchema = z.object({
 					at: z.string(),
 				})
 				.optional(),
+			/**
+			 * `waiting-on-operator` only, when the latest run is a shared check failure's
+			 * report: that episode's base-branch repair (issue #1493).
+			 */
+			sharedCheckRepair: sharedCheckRepairSchema.optional(),
 		}),
 	),
 });
@@ -824,6 +843,12 @@ export interface RunRow {
 	 * only.
 	 */
 	resolveProblemTicket?: ResolveProblemTicketSubject | null;
+	/**
+	 * A shared check failure report's base-branch repair (issue #1493), read from
+	 * the episode its diagnosis names. Null for every other run and for a report
+	 * that names no episode; returned by `runs.getById` only.
+	 */
+	sharedCheckRepair?: SharedCheckRepair | null;
 }
 
 /** Mirrors the server `ResolveProblemTicketSubject` (`src/api/routers/runs.ts`). */

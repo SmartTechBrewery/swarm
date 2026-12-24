@@ -19,6 +19,7 @@ import {
 	wipUsageKey,
 } from '@/lib/wip-usage.js';
 import type { WipTicket, WipUsageEntry } from '@/types/runs.js';
+import { SharedCheckRepairLine } from './shared-check-repair.js';
 import { WorkItemCell } from './work-item-cell.js';
 
 /** The holder's pull request, linked through the server-resolved URL when there is one. */
@@ -95,6 +96,9 @@ function WipTicketRow({ ticket, repository }: { ticket: WipTicket; repository: s
 				</div>
 				{waitingOnOperator && ticket.operatorReason && (
 					<span className="text-amber-200/80">{wipOperatorReasonLabel(ticket.operatorReason)}</span>
+				)}
+				{waitingOnOperator && ticket.sharedCheckRepair && (
+					<SharedCheckRepairLine repair={ticket.sharedCheckRepair} compact />
 				)}
 				{waitingOnOperator && ticket.actionRunId && (
 					<Link
