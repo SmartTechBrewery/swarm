@@ -614,6 +614,15 @@ API key supplied through the environment (`CLAUDE_CODE_OAUTH_TOKEN`,
 `ANTHROPIC_API_KEY`) or a Codex API-key login, which the status commands report as
 logged in whether or not the credential is valid, and any CLI on an older binary or a
 worker on an older SWARM build.
+The **Workers** screen is the one persistent place to see it (issue #1503): the roster
+row carries a `LOGIN REQUIRED · <cli>` mark per logged-out CLI, and the machine's
+dashboard page has a **Login required** section, above Usage limits, naming each CLI,
+when it was first and last reported logged out, the headline of the run that recorded
+it, and the fix (`claude auth login` for Claude). The headline names that run's project
+work, so it is shown only to an administrator or a member of the recording run's
+project; anyone else who can see the machine still sees which CLI is logged out and
+since when. Both disappear once the record is released — by the login check or the
+hourly re-test.
 
 **Updating one from the control plane.** A machine can be asked to move its SWARM
 **install root** to a build and restart into it, instead of pulling by hand on every

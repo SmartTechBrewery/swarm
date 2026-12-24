@@ -114,6 +114,23 @@ export interface WorkerRateLimit {
 	resetHint: string | null;
 }
 
+/**
+ * One of a machine's live **logged-out CLIs** (issue #1503, over issue #1500's
+ * record): that CLI's own run said it is not logged in on this host, so SWARM routes
+ * no work to it here until a human logs it back in. Secret-free: a CLI name, two
+ * instants, and the run's headline.
+ */
+export interface WorkerLoginRequiredCli {
+	/** The agent CLI that is logged out — `claude` | `antigravity` | `codex`. */
+	cli: string;
+	/** ISO 8601 — the first observation of this outage; kept across later ones. */
+	observedAt: string;
+	/** ISO 8601 — the newest run that found it still logged out. */
+	lastObservedAt: string;
+	/** The headline of the run that last recorded it, verbatim; null when none. */
+	detail: string | null;
+}
+
 export interface WorkerRow {
 	workerId: string;
 	displayName: string;
@@ -225,6 +242,12 @@ export interface WorkerRow {
 	 * because the read is shared with `swarm workers list` and does not render them.
 	 */
 	rateLimits: WorkerRateLimit[];
+	/**
+	 * The machine's live logged-out CLIs (issue #1503) — one entry per CLI needing a
+	 * login on this host, `[]` when none does. Unlike a cool-down this *is* an action
+	 * item, so both the roster row and the detail view render it.
+	 */
+	loginRequiredClis: WorkerLoginRequiredCli[];
 	/**
 	 * The update this machine was last asked for, and what came of it (issue #933),
 	 * or `null` if nobody ever has. Read *alongside* `buildIsCurrent`, never in place

@@ -287,6 +287,19 @@ function ConnectionCell({ worker }: { worker: WorkerRow }) {
 					</Badge>
 				</div>
 			) : null}
+			{/* One mark per logged-out CLI (issue #1503): the persistent place an operator
+			    sees which machine needs which login, instead of a notice per waiting run.
+			    Amber for the same reason as Draining; the detail view says what to do. */}
+			{worker.loginRequiredClis.map((record) => (
+				<div key={record.cli}>
+					<Badge
+						tone="caution"
+						title={`${record.cli} reported it is not logged in on this machine (first ${formatRelativeTime(record.observedAt)}) — log it in on this host; SWARM resumes the work by itself`}
+					>
+						Login required · {record.cli}
+					</Badge>
+				</div>
+			))}
 		</div>
 	);
 }
