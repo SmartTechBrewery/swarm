@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { AgentCli, AgentCliResult } from '../harness/agent-cli.js';
 import { logger } from '../lib/logger.js';
+import { CI_FAILING_TESTS_MAX, CI_FAILURE_CAUSES } from './ci-diagnosis.js';
 import {
 	PULL_REQUEST_CONTEXT_FILENAME,
 	type PullRequestContext,
@@ -503,6 +504,10 @@ export const CiResponseHandoffSchema = z.object({
 	body: z.string().min(1),
 	commitSubject: z.string().min(1).max(200).optional(),
 	verification: z.array(VerificationSchema).default([]),
+	// The structured half of a `no-fix` diagnosis (issue #1488), recorded on the run
+	// row. Optional, so an older agent's or a resumed run's hand-off still validates.
+	cause: z.enum(CI_FAILURE_CAUSES).optional(),
+	failingTests: z.array(z.string().min(1)).max(CI_FAILING_TESTS_MAX).optional(),
 });
 
 /**

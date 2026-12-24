@@ -154,11 +154,26 @@ describe('adaptResultToPhaseRun', () => {
 		expect(run.ciOutcome).toBe('no-fix');
 	});
 
+	it('maps a no-fix run’s diagnosis for the settle path’s run-row write (issue #1488)', () => {
+		const ciDiagnosis = {
+			headSha: 'deadbeef',
+			cause: 'flaky' as const,
+			summary: 'Passed on a re-run.',
+			failingTests: [],
+		};
+		const run = adaptResultToPhaseRun(
+			base({ status: 'succeeded', exitCode: 0, ciOutcome: 'no-fix', ciDiagnosis }),
+			SELECTION,
+		);
+		expect(run.ciDiagnosis).toEqual(ciDiagnosis);
+	});
+
 	// Additive in both directions, so `TRANSPORT_PROTOCOL_VERSION` is not bumped:
 	// an older worker omits the field and its `no-fix` runs behave as they did.
 	it('tolerates a result frame from an older worker that reports no CI outcome', () => {
 		const run = adaptResultToPhaseRun(base({ status: 'succeeded', exitCode: 0 }), SELECTION);
 		expect(run.ciOutcome).toBeUndefined();
+		expect(run.ciDiagnosis).toBeUndefined();
 	});
 
 	it('maps a catch-up pass’s branch-update result for the merge hand-back (issue #1117)', () => {

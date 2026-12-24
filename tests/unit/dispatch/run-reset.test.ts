@@ -147,6 +147,7 @@ function makeRun(overrides: Partial<RunRow> = {}): RunRow {
 		reviewAutomationOutcome: null,
 		reviewAbsorbed: null,
 		resolveProblemOutcome: null,
+		ciDiagnosis: null,
 		reviewMergeOutcome: null,
 		reviewMergeMessage: null,
 		reviewMergeAttempt: null,

@@ -25,6 +25,7 @@ import {
 	RESPOND_CI_OUTCOME_FILENAME,
 	runRespondToCiPhase,
 } from '@/pipeline/respond-to-ci.js';
+import { CI_DIAGNOSIS_SUMMARY_MAX, CI_FAILURE_CAUSES } from '@/scm/ci-diagnosis.js';
 import {
 	DeliveryDeferredError,
 	DeliveryDivergedError,
@@ -258,6 +259,7 @@ describe('runRespondToCiPhase', () => {
 
 		expect(result.outcome).toBe('fixed');
 		expect(result.ciOutcome).toBe('fixed');
+		expect(result.ciDiagnosis).toBeUndefined();
 		expect(result.agent.exitCode).toBe(0);
 	});
 
@@ -281,6 +283,41 @@ describe('runRespondToCiPhase', () => {
 		expect(result.ciOutcome).toBe('no-fix');
 		expect(deps.delivery.pushBranch).not.toHaveBeenCalled();
 		expect(deps.delivery.postComment).toHaveBeenCalledTimes(1);
+		// A hand-off without the structured fields still records a diagnosis (issue #1488).
+		expect(result.ciDiagnosis).toEqual({
+			headSha: deps.headSha,
+			cause: null,
+			summary: 'The failure was a flaky runner, not a code defect.',
+			failingTests: [],
+		});
+	});
+
+	it("records a no-fix run's cause, failing tests and truncated explanation (issue #1488)", async () => {
+		const deps = makeDeps();
+		const body = `The base branch's own tests fail. ${'x'.repeat(5000)}`;
+		writeHandoff(
+			deps.path,
+			ciHandoff({
+				outcome: 'no-fix',
+				body,
+				commitSubject: undefined,
+				verification: [],
+				cause: 'base-branch',
+				failingTests: ['tests/unit/a.test.ts', 'tests/unit/b.test.ts'],
+			}),
+		);
+
+		const result = await runRespondToCiPhase(deps);
+
+		expect(result.ciDiagnosis).toMatchObject({
+			headSha: deps.headSha,
+			cause: 'base-branch',
+			failingTests: ['tests/unit/a.test.ts', 'tests/unit/b.test.ts'],
+		});
+		expect(result.ciDiagnosis?.summary).toHaveLength(CI_DIAGNOSIS_SUMMARY_MAX);
+		expect(result.ciDiagnosis?.summary.startsWith("The base branch's own tests fail.")).toBe(true);
+		// The PR comment still carries the agent's whole explanation.
+		expect(deps.delivery.postComment).toHaveBeenCalledWith(expect.objectContaining({ body }));
 	});
 
 	it('continues from a checkpoint on a fresh session, on a different CLI (issue #502)', async () => {
@@ -693,6 +730,14 @@ describe('buildRespondToCiPrompt', () => {
 		expect(prompt).toMatch(/Do NOT `git add`\/commit/);
 		expect(prompt).toContain('Do not merge the PR');
 		expect(prompt).toContain('do not review it');
+	});
+
+	it('asks a no-fix hand-off for its cause and failing tests (issue #1488)', () => {
+		const prompt = buildRespondToCiPrompt(context);
+		expect(prompt).toContain('`cause`');
+		expect(prompt).toContain('`failingTests`');
+		for (const cause of CI_FAILURE_CAUSES) expect(prompt).toContain(`\`${cause}\``);
+		expect(prompt).toMatch(/reproduces on the base branch without this pull request/);
 	});
 
 	it('carries the GH identity guard so the implementer persona token is not overridden', () => {

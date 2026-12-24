@@ -117,6 +117,7 @@ type StubPhaseResult = {
 	reviewOrdinal?: number;
 	automationOutcome?: string;
 	ciOutcome?: string;
+	ciDiagnosis?: { headSha: string; cause: string | null; summary: string; failingTests: string[] };
 	absorbed?: Array<{ url: string; reference: string; evidence: string }>;
 	mergeCatchUp?: { status: string; headSha?: string; message?: string };
 };
@@ -9385,6 +9386,40 @@ describe('processJob', () => {
 				await processJob(createMockScmWebhookJob(), registryReturning(RESPOND_TO_CI_TRIGGER));
 
 				expect(supersedeApprovalsParkedAtHead).not.toHaveBeenCalled();
+			});
+		});
+
+		describe("the CI agent's no-fix diagnosis (issue #1488)", () => {
+			const DIAGNOSIS = {
+				headSha: 'deadbeef',
+				cause: 'base-branch',
+				summary: 'The base branch is red.',
+				failingTests: ['tests/unit/a.test.ts'],
+			};
+
+			it("persists a no-fix run's diagnosis on its own row", async () => {
+				phaseImpl = async () => ({
+					agent: agentResult(),
+					ciOutcome: 'no-fix',
+					ciDiagnosis: DIAGNOSIS,
+				});
+
+				await processJob(createMockScmWebhookJob(), registryReturning(RESPOND_TO_CI_TRIGGER));
+
+				expect(completeRun).toHaveBeenCalledExactlyOnceWith(
+					'run-1',
+					expect.objectContaining({ status: 'completed', ciDiagnosis: DIAGNOSIS }),
+				);
+			});
+
+			it('leaves the column untouched for a run that reports none', async () => {
+				phaseImpl = async () => ({ agent: agentResult(), ciOutcome: 'fixed' });
+
+				await processJob(createMockScmWebhookJob(), registryReturning(RESPOND_TO_CI_TRIGGER));
+
+				const [, input] = completeRun.mock.calls.at(-1) as [string, Record<string, unknown>];
+				expect(input.status).toBe('completed');
+				expect(input.ciDiagnosis).toBeUndefined();
 			});
 		});
 

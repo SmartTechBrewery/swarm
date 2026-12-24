@@ -18,11 +18,15 @@ import {
 	resumeSharedCheckFailures,
 	SHARED_CHECK_EPISODE_MAX_AGE_MS,
 	SHARED_CHECK_WINDOW_MS,
+	SHARED_DIAGNOSIS_EXCERPT_MAX,
+	SHARED_DIAGNOSIS_TESTS_MAX,
 	type SharedCheckFailureDeps,
 	type SharedCheckResumeDeps,
 	sharedCheckCandidates,
+	summarizeSharedDiagnoses,
 	summarizeSharedRunners,
 } from '@/dispatch/shared-check-failure.js';
+import type { CiDiagnosis } from '@/scm/ci-diagnosis.js';
 import type { CheckAttemptRunner, PullRequestDetails } from '@/scm/types.js';
 import type { MergeResumeResult } from '@/worker/merge-automation.js';
 import { createMockProjectConfig } from '../../helpers/factories.js';
@@ -38,6 +42,16 @@ function observation(
 	checkName = 'Verify',
 ): CheckFailureObservation {
 	return { checkName, prNumber, headSha, observedAt: new Date(NOW.getTime() - agoMs) };
+}
+
+function diagnosis(overrides: Partial<CiDiagnosis> = {}): CiDiagnosis {
+	return {
+		headSha: 'h10',
+		cause: 'base-branch',
+		summary: 'The base branch fails the same test.',
+		failingTests: [],
+		...overrides,
+	};
 }
 
 function pullRequest(overrides: Partial<PullRequestDetails> = {}): PullRequestDetails {
@@ -145,6 +159,7 @@ describe('noteAdjudicatedCheckFailures', () => {
 			claimEpisodeReport: vi.fn(async () => true),
 			stampEpisodeBaseHead: vi.fn(async () => true),
 			createFailedRun: vi.fn(async () => 'run-report'),
+			findCiDiagnosisForHead: vi.fn(async () => undefined),
 		} as unknown as typeof deps;
 	});
 
@@ -241,6 +256,47 @@ describe('noteAdjudicatedCheckFailures', () => {
 			'The failed attempts ran on: #10: attempt 1 `m5_pro_sm_1`; #11: attempt 1 `m5_pro_sm_1`, attempt 2 `m5_pro_sm_1`.',
 		);
 		expect(run.error).toContain('All 3 failed attempts ran on one runner, `m5_pro_sm_1`.');
+	});
+
+	it('leaves the report unchanged when no head has a diagnosis (issue #1488)', async () => {
+		await noteAdjudicatedCheckFailures(input(), deps);
+		expect(deps.findCiDiagnosisForHead).toHaveBeenCalledWith(PROJECT.id, PROJECT.repo, '10', 'h10');
+		expect(deps.findCiDiagnosisForHead).toHaveBeenCalledWith(PROJECT.id, PROJECT.repo, '11', 'h11');
+		const run = deps.createFailedRun.mock.calls[0][0] as { error: string };
+		expect(run.error).toBe(
+			`Shared check failure: check Verify fails on 2 approved pull requests in ${PROJECT.repo} ` +
+				"at once: #10 (h10), #11 (h11). SWARM's CI agent judged it unrelated to each of them, " +
+				'so SWARM reported it once here and stopped re-running it and notifying on those pull ' +
+				'requests. Fix or de-flake the check on the base branch, or re-run a pull ' +
+				"request's checks by hand — SWARM merges an approved head once its checks pass.",
+		);
+	});
+
+	it("states the CI agent's diagnosis in the report (issue #1488)", async () => {
+		deps.findCiDiagnosisForHead.mockImplementation(async (_p, _r, prNumber, headSha) =>
+			diagnosis({ headSha, failingTests: [`tests/unit/${prNumber}.test.ts`] }),
+		);
+		await noteAdjudicatedCheckFailures(input(), deps);
+		const run = deps.createFailedRun.mock.calls[0][0] as { error: string };
+		expect(run.error).toContain(
+			"SWARM's CI agent attributed it to the base branch on each of 2 pull requests. " +
+				'Failing tests: tests/unit/10.test.ts, tests/unit/11.test.ts. ' +
+				'Its diagnosis on #10: "The base branch fails the same test." Fix or de-flake',
+		);
+		expect(logger.error).toHaveBeenCalledWith(
+			'shared check failure: one check fails on several approved pull requests',
+			expect.objectContaining({ diagnoses: expect.stringContaining('the base branch') }),
+		);
+	});
+
+	it('still reports when a diagnosis read throws', async () => {
+		deps.findCiDiagnosisForHead.mockRejectedValueOnce(new Error('db down'));
+		deps.findCiDiagnosisForHead.mockResolvedValueOnce(diagnosis({ headSha: 'h11' }));
+		await noteAdjudicatedCheckFailures(input(), deps);
+		expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
+		const run = deps.createFailedRun.mock.calls[0][0] as { error: string };
+		expect(run.error).toContain('attributed it to the base branch on one pull request.');
+		expect(run.error).toContain('Its diagnosis on #11:');
 	});
 
 	it('still reports when a runner read throws', async () => {
@@ -348,6 +404,53 @@ describe('summarizeSharedRunners', () => {
 			},
 		]);
 		expect(summary).toBe('The failed attempts ran on: #10: attempt 1 `a`; #11: attempt 1 `b`.');
+	});
+});
+
+describe('summarizeSharedDiagnoses', () => {
+	const head10 = { prNumber: '10', headSha: 'h10' };
+	const head11 = { prNumber: '11', headSha: 'h11' };
+
+	it('is null when no head has a diagnosis', () => {
+		expect(summarizeSharedDiagnoses([])).toBeNull();
+	});
+
+	it('lists the causes per pull request when they disagree, skipping a head with none', () => {
+		const summary = summarizeSharedDiagnoses([
+			{ head: head10, diagnosis: diagnosis({ cause: 'environment' }) },
+			{ head: head11, diagnosis: diagnosis({ headSha: 'h11', cause: 'flaky' }) },
+			{ head: { prNumber: '12', headSha: 'h12' }, diagnosis: diagnosis({ cause: null }) },
+		]);
+		expect(summary).toContain(
+			"SWARM's CI agent attributed it differently per pull request: #10: environment; #11: flaky.",
+		);
+	});
+
+	it('states no cause when none was named, but still quotes the diagnosis', () => {
+		const summary = summarizeSharedDiagnoses([
+			{ head: head10, diagnosis: diagnosis({ cause: null, summary: 'No idea.' }) },
+		]);
+		expect(summary).toBe('Its diagnosis on #10: "No idea."');
+	});
+
+	it('deduplicates and caps the failing tests', () => {
+		const many = Array.from({ length: SHARED_DIAGNOSIS_TESTS_MAX + 3 }, (_, i) => `t${i}`);
+		const summary = summarizeSharedDiagnoses([
+			{ head: head10, diagnosis: diagnosis({ failingTests: ['t0', 't1'] }) },
+			{ head: head11, diagnosis: diagnosis({ failingTests: many }) },
+		]);
+		expect(summary).toContain(
+			`Failing tests: ${many.slice(0, SHARED_DIAGNOSIS_TESTS_MAX).join(', ')} and 3 more.`,
+		);
+	});
+
+	it("truncates the first head's explanation", () => {
+		const summary = summarizeSharedDiagnoses([
+			{ head: head10, diagnosis: diagnosis({ summary: 'y'.repeat(2000) }) },
+		]) as string;
+		const quoted = summary.slice(summary.indexOf('"') + 1, -1);
+		expect(quoted).toHaveLength(SHARED_DIAGNOSIS_EXCERPT_MAX);
+		expect(quoted.endsWith('…')).toBe(true);
 	});
 });
 

@@ -110,6 +110,7 @@ function makeCappedReviewRun(overrides: Partial<RunRow> = {}): RunRow {
 		reviewAutomationOutcome: 'manual-intervention-required',
 		reviewAbsorbed: null,
 		resolveProblemOutcome: null,
+		ciDiagnosis: null,
 		reviewMergeOutcome: null,
 		reviewMergeMessage: null,
 		reviewMergeAttempt: null,

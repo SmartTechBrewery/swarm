@@ -3,10 +3,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CI_FAILING_TESTS_MAX } from '@/scm/ci-diagnosis.js';
 import {
 	advancedBaseHead,
 	assertCheckoutHoldsHead,
 	assertRemoteFastForwardable,
+	CiResponseHandoffSchema,
 	ConflictHandoffSchema,
 	commitPreparedTree,
 	DeliveryDeferredError,
@@ -45,6 +47,33 @@ afterEach(() => {
 });
 
 describe('SCM delivery hand-offs', () => {
+	describe("Respond-to-CI's no-fix diagnosis (issue #1488)", () => {
+		const noFix = { outcome: 'no-fix', body: 'The base branch is red.' };
+
+		it('accepts a cause and failing tests, and leaves both optional', () => {
+			expect(
+				CiResponseHandoffSchema.parse({
+					...noFix,
+					cause: 'base-branch',
+					failingTests: ['tests/unit/a.test.ts'],
+				}),
+			).toMatchObject({ cause: 'base-branch', failingTests: ['tests/unit/a.test.ts'] });
+			const bare = CiResponseHandoffSchema.parse(noFix);
+			expect(bare.cause).toBeUndefined();
+			expect(bare.failingTests).toBeUndefined();
+		});
+
+		it('rejects an unknown cause and more failing tests than the cap', () => {
+			expect(CiResponseHandoffSchema.safeParse({ ...noFix, cause: 'cosmic-rays' }).success).toBe(
+				false,
+			);
+			const tests = Array.from({ length: CI_FAILING_TESTS_MAX + 1 }, (_, i) => `t${i}`);
+			expect(CiResponseHandoffSchema.safeParse({ ...noFix, failingTests: tests }).success).toBe(
+				false,
+			);
+		});
+	});
+
 	it('validates implementation evidence before delivery', () => {
 		const root = mkdtempSync(join(tmpdir(), 'swarm-delivery-'));
 		roots.push(root);

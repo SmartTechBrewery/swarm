@@ -19,6 +19,7 @@ import type { ProposedScope } from '../../pipeline/planning.js';
 import type { ResolveProblemOutcome } from '../../pipeline/resolve-problem.js';
 import type { CancellationOrigin } from '../../queue/cancellation.js';
 import type { SwarmJob } from '../../queue/jobs.js';
+import type { CiDiagnosis } from '../../scm/ci-diagnosis.js';
 import type { ReviewAbsorbed } from '../../scm/delivery.js';
 import type { FailureDiagnosis } from '../../worker/failure-diagnosis.js';
 import { projects } from './projects.js';
@@ -220,6 +221,17 @@ export const runs = pgTable(
 		 * attempt's outcome.
 		 */
 		resolveProblemOutcome: text('resolve_problem_outcome').$type<ResolveProblemOutcome>(),
+		/**
+		 * What a completed Respond-to-CI `no-fix` run found (issue #1488) — the cause
+		 * the CI agent attributed the failure to (`pull-request`, `base-branch`,
+		 * `environment`, `flaky`, or `null` when it named none), the failing tests and
+		 * its explanation truncated, keyed on the head the run was dispatched on
+		 * (`findCiDiagnosisForHead`). Nullable: every other phase, every `fixed` run,
+		 * every failed attempt and every pre-existing row leaves it null. Cleared on a
+		 * retry ({@link resetRunToRunning}), so a re-running attempt never shows a
+		 * previous attempt's diagnosis.
+		 */
+		ciDiagnosis: jsonb('ci_diagnosis').$type<CiDiagnosis>(),
 		/**
 		 * Provider-neutral merge-automation outcome for this Review run's approval
 		 * (`src/scm/merge.ts`; written by the durable merge dispatch,

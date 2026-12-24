@@ -62,6 +62,7 @@ import {
 	shouldPreserveFailedCheckout,
 } from '@/pipeline/resume.js';
 import type { RecoveryMode } from '@/queue/jobs.js';
+import { type CiDiagnosis, ciDiagnosisFromHandoff } from '@/scm/ci-diagnosis.js';
 import {
 	assertCheckoutHoldsHead,
 	assertRemoteFastForwardable,
@@ -207,6 +208,12 @@ export interface RespondToCiPhaseResult {
 	 * `RespondToReviewPhaseResult.outcome` is a different union.
 	 */
 	ciOutcome: RespondCiOutcome;
+	/**
+	 * What the agent found, recorded only on a `no-fix` run (issue #1488): its cause,
+	 * the failing tests and its explanation, keyed on the dispatched head. Persisted
+	 * as `runs.ci_diagnosis`; absent from a `fixed` run.
+	 */
+	ciDiagnosis?: CiDiagnosis;
 	/** The agent run's result (exit code, duration, captured output). */
 	agent: AgentCliResult;
 }
@@ -430,7 +437,12 @@ export async function runRespondToCiPhase(
 
 		logger.info('Phase finished - Respond-to-CI', { taskId, prNumber, prBranch, outcome });
 
-		return { outcome, ciOutcome: outcome, agent };
+		return {
+			outcome,
+			ciOutcome: outcome,
+			...(outcome === 'no-fix' ? { ciDiagnosis: ciDiagnosisFromHandoff(headSha, handoff) } : {}),
+			agent,
+		};
 	} catch (error) {
 		// `shouldDeferDeliveryFailure` (not a bare progress check): a refusal that is a
 		// property of the prepared tree, or of a branch that cannot fast-forward, settles

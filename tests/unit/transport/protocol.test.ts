@@ -444,6 +444,34 @@ describe('transport protocol schemas', () => {
 			expect(TaskExecutionResultSchema.parse(older)).toEqual(older);
 		});
 
+		it('round-trips a succeeded frame carrying a no-fix diagnosis (issue #1488)', () => {
+			const frame = {
+				type: 'task-execution-result' as const,
+				dispatchId: DISPATCH_ID,
+				status: 'succeeded' as const,
+				phase: 'respond-to-ci' as const,
+				taskId: '17',
+				exitCode: 0,
+				ciOutcome: 'no-fix' as const,
+				ciDiagnosis: {
+					headSha: 'deadbeef',
+					cause: null,
+					summary: 'Could not tell why.',
+					failingTests: [],
+				},
+			};
+			expect(TaskExecutionResultSchema.parse(frame)).toEqual(frame);
+			// Optional and additive, so no protocol-version bump.
+			const { ciDiagnosis, ...older } = frame;
+			expect(TaskExecutionResultSchema.parse(older)).toEqual(older);
+			expect(
+				TaskExecutionResultSchema.safeParse({
+					...frame,
+					ciDiagnosis: { ...ciDiagnosis, cause: 'cosmic-rays' },
+				}).success,
+			).toBe(false);
+		});
+
 		// Validated as a loose string rather than `z.string().datetime()` on purpose: a
 		// terminal result frame must never lose its whole settle over one optional field,
 		// so an unparseable reset reaches the control plane and is handled there.
