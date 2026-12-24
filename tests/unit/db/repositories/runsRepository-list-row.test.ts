@@ -47,11 +47,12 @@ describe('runRetryCount', () => {
 			...createMockScmWebhookJob(),
 			rateLimitRetryAttempt: 2,
 			automaticRetryAttempt: 1,
+			authRetryAttempt: 3,
 			preservedWorkRetryAttempt: 1,
 			dependencyRecheckAttempt: 9,
 			workerEligibilityRecheckAttempt: 4,
 		} as SwarmJob;
 
-		expect(runRetryCount(job)).toBe(4);
+		expect(runRetryCount(job)).toBe(7);
 	});
 });

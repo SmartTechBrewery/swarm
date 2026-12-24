@@ -15,6 +15,7 @@ describe('automatic retry policy registry', () => {
 			maxAttempts: 2,
 			waitReason: 'transport-lost',
 			label: "worker's connection lost",
+			attemptCounter: 'automaticRetryAttempt',
 		});
 	});
 
@@ -26,6 +27,7 @@ describe('automatic retry policy registry', () => {
 			maxAttempts: 3,
 			waitReason: 'cli-login-retry',
 			label: 'agent CLI not logged in',
+			attemptCounter: 'authRetryAttempt',
 		});
 	});
 
@@ -38,6 +40,15 @@ describe('automatic retry policy registry', () => {
 
 	it('lists exactly the admitted failure types', () => {
 		expect(Object.keys(AUTOMATIC_RETRY_POLICIES)).toEqual(['transport-lost', 'auth']);
+	});
+
+	// PR #1507 review, F1: a shared counter would let one kind's retries spend another's
+	// budget, so every entry must count on a counter of its own.
+	it('counts every failure type on a counter of its own', () => {
+		const counters = Object.values(AUTOMATIC_RETRY_POLICIES).map(
+			(policy) => policy?.attemptCounter,
+		);
+		expect(new Set(counters).size).toBe(counters.length);
 	});
 });
 

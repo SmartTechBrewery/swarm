@@ -28,6 +28,7 @@ import {
 	stripRecoveryIntent,
 } from '../queue/jobs.js';
 import type { TriggerPhase } from '../triggers/types.js';
+import type { AutomaticRetryAttemptCounter } from '../worker/automatic-retry-policy.js';
 
 /** The slice of a `phase-deferred` outcome the payload derivation needs. */
 export interface DeferredRetryIntent {
@@ -77,11 +78,12 @@ export interface DeferredRetryIntent {
 	workerEligibilityRecheck?: boolean;
 	/**
 	 * This is an automatic retry of a failure that used to be terminal (issue #1075,
-	 * `../worker/automatic-retry-policy.ts`): it consumes the separate
-	 * {@link SwarmJob.automaticRetryAttempt} budget and leaves the rate-limit one
-	 * untouched.
+	 * `../worker/automatic-retry-policy.ts`), naming the counter its registry entry
+	 * counts on: it consumes that kind's own budget — {@link SwarmJob.automaticRetryAttempt}
+	 * for a lost transport, {@link SwarmJob.authRetryAttempt} for a logged-out CLI —
+	 * and leaves the rate-limit one and every other kind's untouched.
 	 */
-	automaticRetry?: boolean;
+	automaticRetry?: AutomaticRetryAttemptCounter;
 	/**
 	 * This is the one automatic retry of a run that failed terminally while holding
 	 * preserved work (issue #1257, `PRESERVED_WORK_RETRY_POLICY`): it consumes the
@@ -140,6 +142,7 @@ function attemptCounterPatch(
 	workerEligibilityRecheckAttempt?: number;
 	rateLimitRetryAttempt?: number;
 	automaticRetryAttempt?: number;
+	authRetryAttempt?: number;
 	preservedWorkRetryAttempt?: number;
 } {
 	if (intent.dependencyRecheck) {
@@ -149,7 +152,8 @@ function attemptCounterPatch(
 		return { workerEligibilityRecheckAttempt: (job.workerEligibilityRecheckAttempt ?? 0) + 1 };
 	}
 	if (intent.automaticRetry) {
-		return { automaticRetryAttempt: (job.automaticRetryAttempt ?? 0) + 1 };
+		const counter = intent.automaticRetry;
+		return { [counter]: (job[counter] ?? 0) + 1 };
 	}
 	if (intent.preservedWorkRetry) {
 		return { preservedWorkRetryAttempt: (job.preservedWorkRetryAttempt ?? 0) + 1 };
@@ -441,6 +445,7 @@ export function reconstructRetryJob(
 	job.runId = runId;
 	job.rateLimitRetryAttempt = 0;
 	job.automaticRetryAttempt = 0;
+	job.authRetryAttempt = 0;
 	job.preservedWorkRetryAttempt = 0;
 	job.workerEligibilityRecheckAttempt = 0;
 	// The stored payload may be the one an attempt ran with after the machine it was
@@ -525,6 +530,7 @@ export function reconstructResetJob(
 	job.runId = runId;
 	job.rateLimitRetryAttempt = 0;
 	job.automaticRetryAttempt = 0;
+	job.authRetryAttempt = 0;
 	job.preservedWorkRetryAttempt = 0;
 	delete job.adoptedResult;
 	if (job.type === 'pm' && (phase === 'planning' || phase === 'implementation')) {

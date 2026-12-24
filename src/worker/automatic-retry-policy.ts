@@ -17,7 +17,9 @@
  * budget falls through to the same terminal path it always took, so it stays failed
  * for the operator.
  *
- * Adding a type takes four edits: a new `AgentFailureKind`, an entry here, a
+ * Adding a type takes five edits: a new `AgentFailureKind`, an entry here, its own
+ * attempt counter on `SwarmJob` (`../queue/jobs.ts`, named by the entry's
+ * `attemptCounter` and zeroed and summed wherever the others are), a
  * `DispatchWaitReason` member (and its mirrors in `../queue/queued-runs.ts` and the
  * dashboard), and that wait reason's Queue label.
  *
@@ -30,16 +32,16 @@
 import type { ProjectConfig } from '../config/schema.js';
 import type { DispatchWaitReason } from '../db/repositories/dispatchesRepository.js';
 import type { AgentFailureKind } from '../harness/agent-failure.js';
+import type { SwarmJob } from '../queue/jobs.js';
 
 /** How one retryable failure type is retried. */
 export interface AutomaticRetryPolicy {
 	/** How long after the failure the retry is due. */
 	delayMs: number;
 	/**
-	 * How many automatic retries one run gets for this failure type, counted on the
-	 * job's own `automaticRetryAttempt` rather than the rate-limit budget, so earlier
-	 * deferrals of another kind cannot spend it. A manual Retry now or Reset starts a
-	 * fresh budget.
+	 * How many automatic retries one run gets for this failure type, counted on a
+	 * counter of its own rather than the rate-limit budget, so earlier deferrals of
+	 * another kind cannot spend it. A manual Retry now or Reset starts a fresh budget.
 	 */
 	maxAttempts: number;
 	/** The dispatch row's wait reason while the retry is pending. */
@@ -48,48 +50,71 @@ export interface AutomaticRetryPolicy {
 	label: string;
 }
 
+/**
+ * The `SwarmJob` counters a registry entry may count its retries on — one per entry
+ * (PR #1507 review, F1). `automaticRetryAttempt` is `transport-lost`'s, under the name
+ * it had while it was the registry's only entry, so payloads already in flight keep
+ * their budget.
+ */
+export type AutomaticRetryAttemptCounter = keyof Pick<
+	SwarmJob,
+	'automaticRetryAttempt' | 'authRetryAttempt'
+>;
+
+/** A registry entry: the policy plus the job counter its {@link AutomaticRetryPolicy.maxAttempts} is counted on. */
+export interface AutomaticRetryKindPolicy extends AutomaticRetryPolicy {
+	/**
+	 * The job's counter for this failure type. Never shared with another entry: a run
+	 * that lost its transport twice must still get every login retry, and the reverse.
+	 */
+	attemptCounter: AutomaticRetryAttemptCounter;
+}
+
 /** Every failure type retried automatically, with its policy. */
-export const AUTOMATIC_RETRY_POLICIES: Partial<Record<AgentFailureKind, AutomaticRetryPolicy>> = {
-	/**
-	 * The worker's transport was lost and did not return within the grace (issue
-	 * #859). Thirty minutes gives a machine that only dropped off the network time to
-	 * come back, and the retry prefers a different eligible worker anyway
-	 * (`runs.recovery.transportLostWorkerIds`) — unless the run's work is preserved on
-	 * that machine, in which case the retry carries the continuation and stays pinned
-	 * to it (issue #1138). Two retries: a run whose worker keeps vanishing needs a
-	 * human to look at the fleet.
-	 */
-	'transport-lost': {
-		delayMs: 30 * 60 * 1000,
-		maxAttempts: 2,
-		waitReason: 'transport-lost',
-		label: "worker's connection lost",
-	},
-	/**
-	 * The agent CLI on the attempt's worker reported it is not logged in (issue #1502).
-	 * Terminal until then (issue #343), because waiting cannot restore a login — but
-	 * the wait no longer happens on this timer. The failure records the `(worker, CLI)`
-	 * pair as logged out (issue #1500), so the retry's dispatch gate routes it to
-	 * another eligible machine, or — when its work is preserved on the logged-out one,
-	 * or nothing else can run it — holds it token-free under `cli-logged-out` until
-	 * that machine's login check releases the record (issue #1501). Five minutes is
-	 * therefore only the gap before the gate is asked again, not the wait itself.
-	 * Three retries: a CLI that keeps failing its login right after the check passed
-	 * needs a human to look at it, and once they are spent the run fails with today's
-	 * `(authentication failed)` headline.
-	 */
-	auth: {
-		delayMs: 5 * 60 * 1000,
-		maxAttempts: 3,
-		waitReason: 'cli-login-retry',
-		label: 'agent CLI not logged in',
-	},
-};
+export const AUTOMATIC_RETRY_POLICIES: Partial<Record<AgentFailureKind, AutomaticRetryKindPolicy>> =
+	{
+		/**
+		 * The worker's transport was lost and did not return within the grace (issue
+		 * #859). Thirty minutes gives a machine that only dropped off the network time to
+		 * come back, and the retry prefers a different eligible worker anyway
+		 * (`runs.recovery.transportLostWorkerIds`) — unless the run's work is preserved on
+		 * that machine, in which case the retry carries the continuation and stays pinned
+		 * to it (issue #1138). Two retries: a run whose worker keeps vanishing needs a
+		 * human to look at the fleet.
+		 */
+		'transport-lost': {
+			delayMs: 30 * 60 * 1000,
+			maxAttempts: 2,
+			waitReason: 'transport-lost',
+			label: "worker's connection lost",
+			attemptCounter: 'automaticRetryAttempt',
+		},
+		/**
+		 * The agent CLI on the attempt's worker reported it is not logged in (issue #1502).
+		 * Terminal until then (issue #343), because waiting cannot restore a login — but
+		 * the wait no longer happens on this timer. The failure records the `(worker, CLI)`
+		 * pair as logged out (issue #1500), so the retry's dispatch gate routes it to
+		 * another eligible machine, or — when its work is preserved on the logged-out one,
+		 * or nothing else can run it — holds it token-free under `cli-logged-out` until
+		 * that machine's login check releases the record (issue #1501). Five minutes is
+		 * therefore only the gap before the gate is asked again, not the wait itself.
+		 * Three retries: a CLI that keeps failing its login right after the check passed
+		 * needs a human to look at it, and once they are spent the run fails with today's
+		 * `(authentication failed)` headline.
+		 */
+		auth: {
+			delayMs: 5 * 60 * 1000,
+			maxAttempts: 3,
+			waitReason: 'cli-login-retry',
+			label: 'agent CLI not logged in',
+			attemptCounter: 'authRetryAttempt',
+		},
+	};
 
 /** The automatic-retry policy for `kind`, or `undefined` when it is not retried automatically. */
 export function automaticRetryPolicyFor(
 	kind: AgentFailureKind | 'delivery' | undefined,
-): AutomaticRetryPolicy | undefined {
+): AutomaticRetryKindPolicy | undefined {
 	if (kind === undefined || kind === 'delivery') return undefined;
 	return AUTOMATIC_RETRY_POLICIES[kind];
 }

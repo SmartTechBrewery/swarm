@@ -4206,7 +4206,7 @@ describe('processJob', () => {
 
 				it('waits on the logged-out machine, then resumes there from the checkpoint once it is released', async () => {
 					const retry = await stopOnLoggedOutCli();
-					expect(retry).toMatchObject({ recoveryMode: 'checkpoint', automaticRetryAttempt: 1 });
+					expect(retry).toMatchObject({ recoveryMode: 'checkpoint', authRetryAttempt: 1 });
 
 					// The retry is due: A is still logged out, B is free. Pinned, so it waits for
 					// A's login — and keeps waiting however many re-checks that takes.
@@ -5458,7 +5458,7 @@ describe('processJob', () => {
 			phase: 'review',
 			taskId: '17',
 			failureKind: 'auth',
-			automaticRetry: true,
+			automaticRetry: 'authRetryAttempt',
 		});
 		// The CLI that failed to authenticate is the *worker's* (issue #553); probing
 		// this host's PATH would record a bogus status for a login it knows nothing
@@ -6217,7 +6217,7 @@ describe('processJob', () => {
 				attempt: 0,
 				resumable: false,
 				failureKind: 'auth',
-				automaticRetry: true,
+				automaticRetry: 'authRetryAttempt',
 				// A fresh attempt continued nothing, so its retry routes freely.
 				carriedContinuation: undefined,
 			});
@@ -6226,7 +6226,7 @@ describe('processJob', () => {
 			expect(input.attempt).toBe(1);
 			expect(input.availableAt.getTime()).toBeGreaterThanOrEqual(before + FIVE_MINUTES_MS);
 			// Its own counter: the spent rate-limit budget neither blocks nor is charged.
-			expect(input.jobPayload.automaticRetryAttempt).toBe(1);
+			expect(input.jobPayload.authRetryAttempt).toBe(1);
 			expect(input.jobPayload.rateLimitRetryAttempt).toBe(6);
 			expect(input.jobPayload.recoveryMode).toBeUndefined();
 			expect(input.jobPayload.resumeSession).toBeUndefined();
@@ -6255,7 +6255,7 @@ describe('processJob', () => {
 			expect(input.waitReason).toBe('cli-login-retry');
 			expect(input.jobPayload).toMatchObject({
 				recoveryMode: 'checkpoint',
-				automaticRetryAttempt: 1,
+				authRetryAttempt: 1,
 			});
 			// Pinned without the lost-transport bound: the gate's wait for the login is
 			// the unbounded one.
@@ -6295,7 +6295,7 @@ describe('processJob', () => {
 				createMockScmWebhookJob({
 					runId: 'run-1',
 					recoveryMode: 'checkpoint',
-					automaticRetryAttempt: 3,
+					authRetryAttempt: 3,
 				}),
 				registryReturning(REVIEW_TRIGGER),
 			);
@@ -6310,6 +6310,31 @@ describe('processJob', () => {
 			expect(scheduleDispatchRetry).not.toHaveBeenCalled();
 			expect(failDispatch).toHaveBeenCalledWith('dispatch-1', expect.stringContaining(AUTH_ERROR));
 			expect(recordRunPreservedWorker).toHaveBeenCalledWith('run-1');
+		});
+
+		// PR #1507 review, F1: the login budget is its own, so lost transports earlier in
+		// the run cannot have spent it.
+		it('still gets three retries after two transport-lost retries', async () => {
+			loggedOut();
+			scheduleDispatchRetry.mockClear();
+
+			const outcome = await processJob(
+				createMockScmWebhookJob({ automaticRetryAttempt: 2, authRetryAttempt: 2 }),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			expect(outcome).toMatchObject({
+				status: 'phase-deferred',
+				retryDelayMs: FIVE_MINUTES_MS,
+				attempt: 2,
+				failureKind: 'auth',
+				automaticRetry: 'authRetryAttempt',
+			});
+			const [, input] = scheduled();
+			expect(input.waitReason).toBe('cli-login-retry');
+			expect(input.attempt).toBe(3);
+			expect(input.jobPayload.authRetryAttempt).toBe(3);
+			expect(input.jobPayload.automaticRetryAttempt).toBe(2);
 		});
 	});
 
@@ -6343,7 +6368,7 @@ describe('processJob', () => {
 				attempt: 0,
 				resumable: false,
 				failureKind: 'transport-lost',
-				automaticRetry: true,
+				automaticRetry: 'automaticRetryAttempt',
 			});
 			const [, input] = scheduleDispatchRetry.mock.calls.at(-1) as [
 				string,
@@ -6457,6 +6482,34 @@ describe('processJob', () => {
 			);
 
 			expect(outcome.status).toBe('phase-deferred');
+		});
+
+		// PR #1507 review, F1: the transport-loss budget is its own, so logged-out CLIs
+		// earlier in the run cannot have spent it.
+		it('still gets its own two retries after two auth retries', async () => {
+			transportLost();
+			scheduleDispatchRetry.mockClear();
+
+			const outcome = await processJob(
+				createMockScmWebhookJob({ authRetryAttempt: 2, automaticRetryAttempt: 1 }),
+				registryReturning(REVIEW_TRIGGER),
+			);
+
+			expect(outcome).toMatchObject({
+				status: 'phase-deferred',
+				retryDelayMs: THIRTY_MINUTES_MS,
+				attempt: 1,
+				failureKind: 'transport-lost',
+				automaticRetry: 'automaticRetryAttempt',
+			});
+			const [, input] = scheduleDispatchRetry.mock.calls.at(-1) as [
+				string,
+				{ waitReason: string; attempt: number; jobPayload: SwarmJob },
+			];
+			expect(input.waitReason).toBe('transport-lost');
+			expect(input.attempt).toBe(2);
+			expect(input.jobPayload.automaticRetryAttempt).toBe(2);
+			expect(input.jobPayload.authRetryAttempt).toBe(2);
 		});
 
 		it('fails for the operator once its automatic-retry budget is spent', async () => {
@@ -11115,7 +11168,7 @@ describe('processJob', () => {
 				createMockScmWebhookJob({
 					runId: 'run-1',
 					recoveryMode: 'checkpoint',
-					automaticRetryAttempt: 3,
+					authRetryAttempt: 3,
 				}),
 				registryReturning(RESPOND_TO_CI_TRIGGER),
 			);
@@ -11446,7 +11499,7 @@ describe('processJob', () => {
 				status: 'phase-deferred',
 				phase: 'resolve-problem',
 				failureKind: 'auth',
-				automaticRetry: true,
+				automaticRetry: 'authRetryAttempt',
 				resumable: false,
 			});
 			expect(failDispatch).not.toHaveBeenCalled();
@@ -11461,7 +11514,7 @@ describe('processJob', () => {
 				type: 'resolve-problem',
 				failedRunId: FAILED_RUN_ID,
 				runId: 'run-1',
-				automaticRetryAttempt: 1,
+				authRetryAttempt: 1,
 			});
 			expect(revokeRunBoundAgentTokens).toHaveBeenCalledWith('run-1');
 		});

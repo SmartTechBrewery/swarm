@@ -607,8 +607,9 @@ stopped once the CLI is logged in again. No failure comment is posted while it w
 A Resolve problem attempt stopped this way is retried in the same dispatch and does
 not count as its attempt. If the preserved checkout has gone missing in the meantime,
 the run fails with the blocked-recovery reason rather than silently starting over.
-Only if the CLI fails its login on three retries in a row does the run fail with the
-`authentication failed` headline. Both the control plane and the worker need this
+Only once the CLI has failed its login on three retries of the same run — a budget
+of its own, which retries after a lost worker connection do not spend — does the run
+fail with the `authentication failed` headline. Both the control plane and the worker need this
 build: with either one older, the run fails at once, as before. The
 control plane logs one warning per outage, naming the worker and the CLI. When no
 other machine can take the work it waits, without limit and without spending tokens:

@@ -252,6 +252,7 @@ import {
 	resolveRequireAssignee,
 } from './assignee-requirement.js';
 import {
+	type AutomaticRetryAttemptCounter,
 	automaticRetryPolicyFor,
 	PRESERVED_WORK_RETRY_POLICY,
 	preservedWorkRetryPolicyFor,
@@ -510,11 +511,12 @@ export type JobOutcome =
 			workerIneligibilityReason?: DispatchIneligibilityReason;
 			/**
 			 * An automatic retry of a failure that used to be terminal (issue #1075,
-			 * `./automatic-retry-policy.ts`): the retry consumes the separate
-			 * {@link SwarmJob.automaticRetryAttempt} budget, leaving the rate-limit one
-			 * untouched, and `attempt` is read from that counter.
+			 * `./automatic-retry-policy.ts`), naming the job counter its registry entry
+			 * counts on: the retry consumes that kind's own budget, leaving the
+			 * rate-limit one and every other kind's untouched, and `attempt` is read from
+			 * that counter.
 			 */
-			automaticRetry?: boolean;
+			automaticRetry?: AutomaticRetryAttemptCounter;
 			/**
 			 * The one automatic retry of a run that failed terminally while holding
 			 * preserved work (issue #1257, {@link deferPreservedWorkRetry}), naming that
@@ -1132,7 +1134,7 @@ function deferAgentRunError(
 		pmPhaseStarted:
 			job.type === 'pm' && (trigger.phase === 'planning' || trigger.phase === 'implementation'),
 		failureKind: failure.kind,
-		automaticRetry: automatic || undefined,
+		automaticRetry: automatic,
 	};
 }
 
@@ -1350,26 +1352,27 @@ function automaticRetryNote(job: SwarmJob): string {
 
 /**
  * The retry budget a deferrable failure spends. A failure type retried automatically
- * (issue #1075) is bounded by its own registry entry, on its own counter, so earlier
- * rate-limit or timeout deferrals of the same run cannot have spent it; every other
- * kind shares the rate-limit counter, with capacity's shorter bound.
+ * (issue #1075) is bounded by its own registry entry, on the counter that entry names
+ * (`automatic`), so neither earlier rate-limit or timeout deferrals of the same run nor
+ * another automatic kind's retries can have spent it (PR #1507 review, F1); every
+ * other kind shares the rate-limit counter, with capacity's shorter bound.
  */
 function retryBudgetFor(
 	failure: DeferrableFailure,
 	job: SwarmJob,
-): { attempt: number; maxRetries: number; automatic: boolean } {
+): { attempt: number; maxRetries: number; automatic: AutomaticRetryAttemptCounter | undefined } {
 	const policy = automaticRetryPolicyFor(failure.kind);
 	if (policy) {
 		return {
-			attempt: job.automaticRetryAttempt ?? 0,
+			attempt: job[policy.attemptCounter] ?? 0,
 			maxRetries: policy.maxAttempts,
-			automatic: true,
+			automatic: policy.attemptCounter,
 		};
 	}
 	return {
 		attempt: job.rateLimitRetryAttempt ?? 0,
 		maxRetries: failure.kind === 'capacity' ? MAX_CAPACITY_RETRIES : MAX_RATE_LIMIT_RETRIES,
-		automatic: false,
+		automatic: undefined,
 	};
 }
 
@@ -1717,7 +1720,7 @@ function deferralAttempt(
 ): number {
 	if (outcome.dependencyRecheck) return next.dependencyRecheckAttempt ?? 0;
 	if (outcome.workerEligibilityRecheck) return next.workerEligibilityRecheckAttempt ?? 0;
-	if (outcome.automaticRetry) return next.automaticRetryAttempt ?? 0;
+	if (outcome.automaticRetry) return next[outcome.automaticRetry] ?? 0;
 	if (outcome.preservedWorkRetry) return next.preservedWorkRetryAttempt ?? 0;
 	return next.rateLimitRetryAttempt ?? 0;
 }

@@ -2595,6 +2595,7 @@ export function runRetryCount(job: SwarmJob | null): number {
 	return (
 		(job.rateLimitRetryAttempt ?? 0) +
 		(job.automaticRetryAttempt ?? 0) +
+		(job.authRetryAttempt ?? 0) +
 		(job.preservedWorkRetryAttempt ?? 0)
 	);
 }
