@@ -778,6 +778,13 @@
       "when": 1798102642443,
       "tag": "0110_shared_check_failure_rerun_passed_heads",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1798131463003,
+      "tag": "0111_worker_cli_login_required",
+      "breakpoints": true
     }
   ]
 }

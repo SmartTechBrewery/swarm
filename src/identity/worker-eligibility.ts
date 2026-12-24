@@ -11,7 +11,8 @@
  * active sharing consent → draining (issue #919) → connection/health → free
  * capacity → whether the machine holds the repository (issues #714, #1056) → declared
  * phase support (issue #467) → the enrollment's own allowed phases (issue #509) →
- * declared CLI capability → that CLI's own cool-down (issue #981). The first
+ * declared CLI capability → that CLI's login on the machine (issue #1500) → that
+ * CLI's own cool-down (issue #981). The first
  * missing signal wins, so a caller always gets
  * *the* reason to show rather than a set to prioritize itself. The first two
  * checks together are exactly `isRoutable` (`./worker-enrollment.ts`, #337's named seam); they are
@@ -93,6 +94,14 @@ import { permitsPhase, type WorkerEnrollment } from './worker-enrollment.js';
  *   the worker's declared capabilities, or the enrollment does not allow it on
  *   this project — or, for Resolve problem, it is a CLI that cannot attach the
  *   SWARM operator MCP server the phase works through (issue #1395).
+ * - `cli-logged-out` — this machine's own CLI reported, on a real run, that it is
+ *   not logged in (a structural `auth` failure, issue #1500), recorded per
+ *   `(worker, CLI)`. Distinct from `missing-cli-capability` because the machine has
+ *   the CLI and is allowed it, and from `cli-rate-limited` because nothing releases
+ *   it at a known instant — only a login on that host does. It is judged ahead of
+ *   `cli-rate-limited` because it is the more fundamental statement of the two: an
+ *   allowance cannot be spent on a CLI nobody can use. The machine's other CLIs are
+ *   untouched.
  * - `cli-rate-limited` — this machine's own CLI reported a usage limit on a real
  *   run, recorded per `(worker, CLI)` with the instant it is expected back (issue
  *   #981), and that instant has not passed. Distinct from `missing-cli-capability`
@@ -117,6 +126,7 @@ export const IneligibilityReasonSchema = z.enum([
 	'missing-phase-capability',
 	'phase-not-permitted',
 	'missing-cli-capability',
+	'cli-logged-out',
 	'cli-rate-limited',
 ]);
 
@@ -199,6 +209,14 @@ export interface WorkerEligibilityInput {
 	 * "this machine is cooling on nothing".
 	 */
 	rateLimitedClis: ReadonlyMap<AgentCli, Date>;
+	/**
+	 * The CLIs this worker has reported logged out on a real run (issue #1500) —
+	 * resolved by the caller from the live `(worker, CLI)` login records, exactly as
+	 * {@link rateLimitedClis} is. Required for the same reason; an empty set is the
+	 * ordinary case and means "every CLI on this machine is logged in, as far as
+	 * any run has shown".
+	 */
+	loggedOutClis: ReadonlySet<AgentCli>;
 }
 
 /**
@@ -214,7 +232,7 @@ export function resolveTargetCli(target: AgentTarget, phaseDefaultCli: AgentCli)
  * Judge one worker against one candidate target, returning the first missing
  * signal in ADR-001's order (enrollment → consent → draining → connection →
  * capacity → repository → phase capability → phase permission → CLI capability →
- * CLI cool-down). Pure: it reads only what it is given.
+ * CLI login → CLI cool-down). Pure: it reads only what it is given.
  */
 export function evaluateWorkerEligibility(input: WorkerEligibilityInput): EligibilityResult {
 	const { worker, enrollment, availability, target, phaseDefaultCli, phase, repository } = input;
@@ -287,14 +305,27 @@ export function evaluateWorkerEligibility(input: WorkerEligibilityInput): Eligib
 	if (phase === 'resolve-problem' && !cliSupportsMcpServer(cli)) {
 		return { eligible: false, reason: 'missing-cli-capability' };
 	}
-	// The machine has the CLI and is allowed it — but its own allowance on that CLI
-	// is spent until the recorded instant (issue #981). Judged immediately *after*
-	// the capability check so the two read in the right order: a machine that lacks
-	// the CLI reports the more fundamental reason, and a cool-down is only meaningful
-	// for a CLI the pairing could otherwise have run. The map holds live records
-	// only, so membership alone is the verdict.
-	if (input.rateLimitedClis.has(cli)) {
-		return { eligible: false, reason: 'cli-rate-limited' };
-	}
-	return { eligible: true };
+	const observed = observedCliRefusal(input, cli);
+	return observed ? { eligible: false, reason: observed } : { eligible: true };
+}
+
+/**
+ * What real runs on this machine's CLI have shown about it, for a CLI the pairing
+ * could otherwise run — the last two checks of {@link evaluateWorkerEligibility},
+ * judged only after every capability check so a machine that lacks the CLI reports
+ * the more fundamental reason. Both inputs hold live records only, so membership
+ * alone is the verdict.
+ */
+function observedCliRefusal(
+	input: Pick<WorkerEligibilityInput, 'loggedOutClis' | 'rateLimitedClis'>,
+	cli: AgentCli,
+): 'cli-logged-out' | 'cli-rate-limited' | undefined {
+	// A real run reported the CLI is not logged in (issue #1500). Ahead of the
+	// cool-down because a login is the more fundamental of the two: a quota means
+	// nothing on a CLI nobody can use.
+	if (input.loggedOutClis.has(cli)) return 'cli-logged-out';
+	// Its own allowance on that CLI is spent until the recorded instant (issue #981):
+	// a cool-down is only meaningful for a CLI the pairing could otherwise have run.
+	if (input.rateLimitedClis.has(cli)) return 'cli-rate-limited';
+	return undefined;
 }

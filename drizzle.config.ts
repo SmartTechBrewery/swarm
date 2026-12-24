@@ -25,6 +25,7 @@ export default defineConfig({
 		'./src/db/schema/workerSessions.ts',
 		'./src/db/schema/workerProjectEnrollments.ts',
 		'./src/db/schema/workerCliRateLimits.ts',
+		'./src/db/schema/workerCliLoginRequired.ts',
 		'./src/db/schema/workerScmCredentials.ts',
 		'./src/db/schema/workerUpdateRollouts.ts',
 		'./src/db/schema/checkoutDiscards.ts',

@@ -70,6 +70,8 @@ function makeInput(overrides: Partial<WorkerEligibilityInput> = {}): WorkerEligi
 		repository: TASK_REPOSITORY,
 		// Cooling on nothing (issue #981) — the regression bar for every other case.
 		rateLimitedClis: new Map(),
+		// Logged out on nothing (issue #1500), likewise.
+		loggedOutClis: new Set(),
 		...overrides,
 	};
 }
@@ -79,7 +81,7 @@ function evaluate(overrides: Partial<WorkerEligibilityInput> = {}): EligibilityR
 }
 
 describe('IneligibilityReasonSchema', () => {
-	it('covers exactly the nine predicate reasons, in check order', () => {
+	it('covers exactly the ten predicate reasons, in check order', () => {
 		expect(INELIGIBILITY_REASONS).toEqual([
 			'missing-enrollment',
 			'missing-consent',
@@ -89,6 +91,7 @@ describe('IneligibilityReasonSchema', () => {
 			'missing-phase-capability',
 			'phase-not-permitted',
 			'missing-cli-capability',
+			'cli-logged-out',
 			'cli-rate-limited',
 		]);
 	});
@@ -456,6 +459,48 @@ describe('evaluateWorkerEligibility', () => {
 
 		it('changes nothing when the machine is cooling on nothing', () => {
 			expect(evaluate({ rateLimitedClis: new Map() })).toEqual({ eligible: true });
+		});
+	});
+
+	// Issue #1500: a real run on this machine's CLI reported it is not logged in. The
+	// set the caller passes holds *live* records only.
+	describe('cli-logged-out (issue #1500)', () => {
+		it('refuses a target on the CLI the machine reported logged out', () => {
+			expect(evaluate({ target: { cli: 'claude' }, loggedOutClis: new Set(['claude']) })).toEqual({
+				eligible: false,
+				reason: 'cli-logged-out',
+			});
+		});
+
+		it('still allows the same machine a target on one of its other CLIs', () => {
+			expect(evaluate({ target: { cli: 'codex' }, loggedOutClis: new Set(['claude']) })).toEqual({
+				eligible: true,
+			});
+		});
+
+		it('reports missing-cli-capability first for a CLI the worker does not declare', () => {
+			expect(
+				evaluate({
+					worker: makeWorker({ capabilities: ['claude'] }),
+					target: { cli: 'codex' },
+					loggedOutClis: new Set(['codex']),
+				}),
+			).toEqual({ eligible: false, reason: 'missing-cli-capability' });
+		});
+
+		// A quota cannot be spent on a CLI nobody can use, so the login is the reason.
+		it('outranks a cool-down on the same CLI', () => {
+			expect(
+				evaluate({
+					target: { cli: 'claude' },
+					loggedOutClis: new Set(['claude']),
+					rateLimitedClis: new Map([['claude', new Date('2026-01-01T14:20:00Z')]]),
+				}),
+			).toEqual({ eligible: false, reason: 'cli-logged-out' });
+		});
+
+		it('changes nothing when no CLI is logged out', () => {
+			expect(evaluate({ loggedOutClis: new Set() })).toEqual({ eligible: true });
 		});
 	});
 

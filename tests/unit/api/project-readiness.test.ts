@@ -130,6 +130,7 @@ function candidate(
 		},
 		availability: { connected: overrides.connected ?? true, activeRuns: 1 },
 		rateLimitedClis: new Map(),
+		loggedOutClis: new Set(),
 		ownerPrivilege: overrides.ownerPrivilege ?? 'projectAdmin',
 	} as unknown as WorkerDispatchCandidate;
 }

@@ -42,6 +42,7 @@
 
 import { Worker } from 'bullmq';
 import { failStaleRunningRuns, updateRunJobPayload } from '../db/repositories/runsRepository.js';
+import { recordWorkerCliLoggedOut } from '../db/repositories/workerCliLoginRequiredRepository.js';
 import {
 	MAX_CLI_COOLDOWN_MS,
 	recordWorkerCliRateLimit,
@@ -401,6 +402,61 @@ export async function recordReportedRateLimit(
 		});
 	} catch (err) {
 		logger.error('Failed to record a reported CLI rate limit (dispatch settles regardless)', {
+			dispatchId: result.dispatchId,
+			workerId: selection.workerId,
+			cli: selection.cli,
+			error: describeError(err),
+		});
+	}
+}
+
+/**
+ * Record that the CLI a run used is logged out on the machine that ran it (issue
+ * #1500), so the federated eligibility gate refuses that `(worker, CLI)` pair with
+ * `cli-logged-out` while the machine's other CLIs stay routable.
+ *
+ * It acts on the frame's **structural** `failureKind: 'auth'` alone — the worker
+ * sets it only for the agent CLI's own `AgentRunError{kind:'auth'}`
+ * (`deferrableOrFailedResult`, `../transport/assignment-execution.ts`) — and never on
+ * message text, so an SCM or PM token failure whose headline says "authentication
+ * failed" records nothing. Any status counts, so a future `deferred` auth frame is
+ * already covered; a cancelled frame never does, because a user's stop is not
+ * evidence about the login.
+ *
+ * The row's creation — a new outage, or one whose backstop had lapsed — logs the
+ * one `warn` an operator sees per outage; a refresh of a live record logs at debug.
+ * Best-effort and fully swallowed, like {@link recordReportedRateLimit}: bookkeeping
+ * must never fail a settle.
+ */
+export async function recordReportedCliLoggedOut(
+	result: TaskExecutionResult,
+	selection: DispatchSelection,
+): Promise<void> {
+	if (result.failureKind !== 'auth' || result.cancelled) return;
+	try {
+		const { created } = await recordWorkerCliLoggedOut({
+			workerId: selection.workerId,
+			cli: selection.cli,
+			observedAt: new Date(),
+			detail: result.error ?? result.reason,
+			dispatchId: result.dispatchId,
+		});
+		const context = {
+			worker: selection.workerName,
+			workerId: selection.workerId,
+			cli: selection.cli,
+			dispatchId: result.dispatchId,
+		};
+		if (created) {
+			logger.warn(
+				'Agent CLI on a worker requires a login — taking it out of rotation for that CLI',
+				context,
+			);
+		} else {
+			logger.debug('Refreshed a logged-out agent CLI record on a worker', context);
+		}
+	} catch (err) {
+		logger.error('Failed to record a logged-out agent CLI (dispatch settles regardless)', {
 			dispatchId: result.dispatchId,
 			workerId: selection.workerId,
 			cli: selection.cli,
@@ -1019,6 +1075,9 @@ async function pushAndAwaitResult(context: DispatchPhaseContext): Promise<PhaseR
 		// Learn the machine's spent allowance before the settle re-routes anything
 		// (issue #981). Best-effort, so the adapter below runs either way.
 		await recordReportedRateLimit(result, selection);
+		// Likewise learn a logged-out CLI (issue #1500), so the retry or the next
+		// dispatch is never routed back to that machine's CLI.
+		await recordReportedCliLoggedOut(result, selection);
 		return adaptResultToPhaseRun(
 			result,
 			selection,

@@ -50,7 +50,9 @@
  *    worker against one target: active enrollment → sharing consent → draining
  *    (issue #919) → connection/health → free capacity → whether it holds a checkout
  *    of the repository (issues #714, #1056) → declared phase support (issue #467) → the enrollment's
- *    allowed phases (issue #509) → declared/allowed CLI → that CLI's own cool-down
+ *    allowed phases (issue #509) → declared/allowed CLI → that CLI's login (issue
+ *    #1500: a machine whose CLI reported it is logged out is given no more work on
+ *    *that* CLI) → that CLI's own cool-down
  *    (issue #981: a machine whose CLI reported a usage limit is given no more work
  *    on *that* CLI until the recorded instant, and keeps taking work on its others).
  *
@@ -131,6 +133,7 @@
 
 import type { AgentTarget } from '../config/schema.js';
 import type { AgentCli } from '../harness/agent-cli.js';
+import { CLAUDE_AUTH_RECOVERY } from '../harness/agent-failure.js';
 import { resolveAssignedUser } from '../identity/assignee-resolver.js';
 import {
 	evaluateWorkerEligibility,
@@ -494,6 +497,11 @@ const REASON_PRIORITY: readonly IneligibilityReason[] = [
 	// stays pinned on top because it remains the best news available — a machine that
 	// is merely busy will free up without any allowance having to refill.
 	'cli-rate-limited',
+	// Directly below `cli-rate-limited` (issue #1500), even though the predicate judges
+	// it first: a cool-down ends by itself at a known instant, which is better news
+	// than a login only a human on that host restores. Above every structural reason
+	// because a logged-out candidate still cleared every one of them.
+	'cli-logged-out',
 	'missing-cli-capability',
 	// The two phase reasons sit below `missing-cli-capability` by the same "closer to
 	// eligible wins" rule: the predicate checks both phase conditions *before* the
@@ -562,6 +570,13 @@ const AVAILABILITY_REFUSAL: Record<DispatchIneligibilityReason, boolean> = {
 	// share a timing policy and answer an operator differently, and
 	// `deferralWaitReason` keys that off this reason directly, ahead of this flag.
 	'cli-rate-limited': true,
+	// Availability-shaped (issue #1500): nothing about the pairing is structurally
+	// wrong, and the record releases itself (today at its coded backstop, later on a
+	// worker-side login check), so the wait ends without any SWARM change. `true` is
+	// also what lets a release or another machine connecting wake the row promptly
+	// rather than on the next timed re-check. Its wait reason is its own,
+	// `worker-cli-logged-out`, keyed off this reason ahead of the flag.
+	'cli-logged-out': true,
 	// A machine coming online cannot clear this (issue #714): a checkout is re-declared
 	// only at handshake, and what ends the wait is a human pointing a worker at this
 	// repository or enrolling one that already holds it. A machine that *does* hold it
@@ -628,6 +643,12 @@ function ineligibilityMessage(
 		 * Absent when no candidate reported `cli-rate-limited`.
 		 */
 		coolingUntil?: Date;
+		/**
+		 * Every `(worker, CLI)` pair a candidate was refused for as logged out (issue
+		 * #1500), so the refusal names the machine and the CLI that need a login.
+		 * Absent when no candidate reported `cli-logged-out`.
+		 */
+		loggedOut?: LoggedOutPair[];
 		/**
 		 * Resolve problem only (issue #1419): the installation-admin-owned worker the
 		 * dispatch is waiting for, for `instance-admin-worker-busy`.
@@ -705,6 +726,12 @@ function ineligibilityMessageBody(
 		// the difference between "something is wrong" and "this resumes at 14:20".
 		case 'cli-rate-limited':
 			return `No enrolled worker for ${owner} can run any configured model target for this phase (${context.clis.join(', ')}) right now — every machine that could has hit its usage limit on that CLI. Nothing needs to be fixed: each machine is expected back${context.coolingUntil ? ` by ${context.coolingUntil.toISOString()}` : ''}, and this work runs on the next re-check after that. Other CLIs on the same machines are unaffected.`;
+		// Names every machine and CLI that needs a login (issue #1500), because the fix
+		// is a human on that host: SWARM cannot log a CLI in. What ends the wait is stated
+		// plainly — the login — and that nothing in SWARM has to be changed for the work
+		// to resume, so the message reads as an instruction rather than a fault report.
+		case 'cli-logged-out':
+			return cliLoggedOutMessage(owner, context);
 		// Phase-generic on purpose: this text is posted on the board item once the
 		// recheck budget is spent, and a daemon may declare any subset — naming
 		// `planning`/DB-free specifically would hand the operator a wrong diagnosis for
@@ -730,6 +757,27 @@ function ineligibilityMessageBody(
 		case 'instance-admin-worker-busy':
 			return `Resolve problem prefers workers owned by an installation administrator, and worker '${context.waitingForWorker ?? 'unknown'}' is one — it is connected and can run this phase but every slot is taken. Waiting for it rather than using a project administrator's worker; nothing needs fixing.`;
 	}
+}
+
+/**
+ * The `cli-logged-out` refusal (issue #1500): which machine needs which CLI logged
+ * in, how to do it — Claude's own recovery copy where the CLI is Claude — that the
+ * work resumes by itself once the login works again, and that the machine's other
+ * CLIs are unaffected.
+ */
+function cliLoggedOutMessage(
+	owner: string,
+	context: Parameters<typeof ineligibilityMessage>[1],
+): string {
+	const pairs = context.loggedOut ?? [];
+	const named =
+		pairs.length > 0
+			? pairs.map((pair) => `worker '${pair.worker}' (${pair.cli})`).join(', ')
+			: `the machines that could run it (${context.clis.join(', ')})`;
+	const claudeHint = pairs.some((pair) => pair.cli === 'claude')
+		? ` For claude: ${CLAUDE_AUTH_RECOVERY}.`
+		: '';
+	return `No enrolled worker for ${owner} can run any configured model target for this phase (${context.clis.join(', ')}) right now — the CLI needs a login on ${named}: a run there reported that the CLI is not logged in. Log that CLI in on that machine.${claudeHint} Nothing needs to change in SWARM: this work resumes by itself once the login works again. Other CLIs on the same machine are unaffected.`;
 }
 
 /**
@@ -824,6 +872,8 @@ function eligibleWorkersForDemand(
 						// constrained than it is and could divert this dispatch for contention
 						// that cannot happen.
 						rateLimitedClis: candidate.rateLimitedClis,
+						// Likewise a logged-out CLI (issue #1500) is not an option it has.
+						loggedOutClis: candidate.loggedOutClis,
 					}).eligible,
 			)
 			.map((candidate) => candidate.worker.id);
@@ -943,7 +993,34 @@ async function selectEligibleWorker(
  */
 type TargetWalkOutcome =
 	| { selection: DispatchSelection }
-	| { reported: Set<IneligibilityReason>; coolingUntil?: Date };
+	| { reported: Set<IneligibilityReason>; coolingUntil?: Date; loggedOut?: LoggedOutPair[] };
+
+/** One `(worker, CLI)` pair the gate refused as logged out (issue #1500). */
+interface LoggedOutPair {
+	/** The worker's display name, or its id when it has none. */
+	worker: string;
+	cli: AgentCli;
+}
+
+/** `pairs` plus `next`, unless that `(worker, CLI)` pair is already named. */
+function withLoggedOutPair(
+	pairs: LoggedOutPair[] | undefined,
+	next: LoggedOutPair,
+): LoggedOutPair[] {
+	const known = pairs ?? [];
+	return known.some((pair) => pair.worker === next.worker && pair.cli === next.cli)
+		? known
+		: [...known, next];
+}
+
+/** Both lists' pairs, each named once — for merging two walks (issue #1500). */
+function mergeLoggedOut(
+	a: LoggedOutPair[] | undefined,
+	b: LoggedOutPair[] | undefined,
+): LoggedOutPair[] | undefined {
+	if (!a?.length) return b;
+	return (b ?? []).reduce(withLoggedOutPair, a);
+}
 
 /**
  * Walk `input.targets` in priority order over `roster` (already pinned, affinity- and
@@ -970,6 +1047,9 @@ async function walkTargets(
 	// only that it is waiting. Soonest rather than latest: the first record to lapse
 	// is the first re-check that can select somebody.
 	let coolingUntil: Date | undefined;
+	// Every logged-out `(worker, CLI)` pair refused on the way (issue #1500), so the
+	// refusal message names exactly which machine needs which CLI logged in.
+	let loggedOut: LoggedOutPair[] | undefined;
 	for (const [targetIndex, target] of input.targets.entries()) {
 		const eligible: WorkerDispatchCandidate[] = [];
 		for (const candidate of roster) {
@@ -982,12 +1062,19 @@ async function walkTargets(
 				phase: input.phase,
 				repository: input.repository,
 				rateLimitedClis: candidate.rateLimitedClis,
+				loggedOutClis: candidate.loggedOutClis,
 			});
 			if (verdict.eligible) {
 				eligible.push(candidate);
 				continue;
 			}
 			reported.add(verdict.reason);
+			if (verdict.reason === 'cli-logged-out') {
+				loggedOut = withLoggedOutPair(loggedOut, {
+					worker: candidate.worker.displayName || candidate.worker.id,
+					cli: resolveTargetCli(target, input.phaseDefaultCli),
+				});
+			}
 			if (verdict.reason === 'cli-rate-limited') {
 				coolingUntil = earlierCoolDown(
 					coolingUntil,
@@ -1028,7 +1115,7 @@ async function walkTargets(
 			},
 		};
 	}
-	return { reported, coolingUntil };
+	return { reported, coolingUntil, loggedOut };
 }
 
 /**
@@ -1056,6 +1143,7 @@ function isBusyButAble(
 				phase: input.phase,
 				repository: input.repository,
 				rateLimitedClis: candidate.rateLimitedClis,
+				loggedOutClis: candidate.loggedOutClis,
 			}).eligible,
 	);
 }
@@ -1113,6 +1201,7 @@ async function walkByOwnerPrivilege(
 	return {
 		reported: new Set([...fromInstanceTier.reported, ...fromProjectTier.reported]),
 		coolingUntil: earlierCoolDown(fromInstanceTier.coolingUntil, fromProjectTier.coolingUntil),
+		loggedOut: mergeLoggedOut(fromInstanceTier.loggedOut, fromProjectTier.loggedOut),
 	};
 }
 
@@ -1236,7 +1325,7 @@ export async function evaluateDispatchEligibility(
 			: await walk(permitted);
 	if ('status' in outcome) return outcome;
 	if ('selection' in outcome) return { status: 'selected', selection: outcome.selection };
-	const { reported, coolingUntil } = outcome;
+	const { reported, coolingUntil, loggedOut } = outcome;
 
 	// An assignee whose own workers are merely busy/offline is the scheduler-level
 	// verdict, not a per-worker one: the work waits for *that user's* worker. A pin
@@ -1249,7 +1338,10 @@ export async function evaluateDispatchEligibility(
 	// on them forever would be the wrong answer. A pinned continuation whose machine
 	// is cooling aggregates to `cli-rate-limited` rather than `worker-unavailable`
 	// (issue #981), so it too keeps its own text and its own bounded budget — which is
-	// correct, because that wait really does end by itself at a named instant.
+	// correct, because that wait really does end by itself at a named instant. A
+	// pinned machine whose CLI is logged out likewise keeps `cli-logged-out` (issue
+	// #1500): its text names the login that ends the wait, which "waiting for the
+	// machine" would hide.
 	const aggregated = aggregateReason(reported);
 	const reason: DispatchIneligibilityReason =
 		aggregated !== 'worker-unavailable'
@@ -1262,6 +1354,6 @@ export async function evaluateDispatchEligibility(
 	return {
 		status: 'ineligible',
 		reason,
-		message: ineligibilityMessage(reason, { ...messageContext, coolingUntil }),
+		message: ineligibilityMessage(reason, { ...messageContext, coolingUntil, loggedOut }),
 	};
 }

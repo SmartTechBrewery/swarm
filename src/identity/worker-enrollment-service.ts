@@ -73,6 +73,7 @@ import { listMembersForProject } from '../db/repositories/projectMembersReposito
 import { findProjectRecordByIdFromDb } from '../db/repositories/projectsRepository.js';
 import { getRunByIdFromDb, isPipelineRun } from '../db/repositories/runsRepository.js';
 import { getUserById } from '../db/repositories/usersRepository.js';
+import { listActiveWorkerCliLoggedOut } from '../db/repositories/workerCliLoginRequiredRepository.js';
 import {
 	listActiveCliRateLimitsForWorker,
 	listActiveCliRateLimitsForWorkers,
@@ -364,6 +365,12 @@ export interface WorkerDispatchCandidate {
 	 */
 	rateLimitedClis: ReadonlyMap<AgentCli, Date>;
 	/**
+	 * The machine's **live** logged-out CLIs (issue #1500) — resolved beside the
+	 * cool-downs in one batched read, for the same reason. Empty for a machine no
+	 * run has reported a logged-out CLI on, which is the ordinary case.
+	 */
+	loggedOutClis: ReadonlySet<AgentCli>;
+	/**
 	 * How much authority the worker's **owner** holds on this project (issue #1419) —
 	 * a fifth DB-resolved signal, carried here for the same reason as the two above.
 	 * The Resolve problem phase routes on it, because its agent's SWARM tools act
@@ -406,7 +413,9 @@ export type WorkerOwnerPrivilege = 'instanceAdmin' | 'projectAdmin' | 'none';
  * Each candidate also carries the machine's live CLI cool-downs (issue #981),
  * resolved in **one batched read** before the loop rather than as a fourth
  * per-worker query — and still filtering nothing: a cooling machine is a candidate
- * the predicate refuses for a named reason, not one this listing hides.
+ * the predicate refuses for a named reason, not one this listing hides. Its
+ * logged-out CLIs (issue #1500) come from a second batched read beside it, on the
+ * same terms.
  *
  * And each carries its owner's privilege on the project (issue #1419): one
  * membership read for the project, plus one user read per **distinct** owner
@@ -418,9 +427,9 @@ export async function listProjectDispatchCandidates(
 ): Promise<WorkerDispatchCandidate[]> {
 	const enrollments = await listEnrollmentsForProject(projectId);
 	if (enrollments.length === 0) return [];
-	const rateLimits = await listActiveWorkerCliRateLimits(
-		enrollments.map((enrollment) => enrollment.workerId),
-	);
+	const workerIds = enrollments.map((enrollment) => enrollment.workerId);
+	const rateLimits = await listActiveWorkerCliRateLimits(workerIds);
+	const loggedOut = await listActiveWorkerCliLoggedOut(workerIds);
 	const ownerPrivilegeOf = await ownerPrivilegeResolver(projectId);
 	const candidates: WorkerDispatchCandidate[] = [];
 	for (const enrollment of enrollments) {
@@ -432,6 +441,7 @@ export async function listProjectDispatchCandidates(
 			enrollment,
 			availability: { connected, activeRuns },
 			rateLimitedClis: rateLimits.get(worker.id) ?? new Map<AgentCli, Date>(),
+			loggedOutClis: loggedOut.get(worker.id) ?? new Set<AgentCli>(),
 			ownerPrivilege: await ownerPrivilegeOf(worker.ownerUserId),
 		});
 	}

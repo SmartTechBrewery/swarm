@@ -348,13 +348,14 @@ const jobBase = z.object({
 	 * busy, consent was revoked, an enrollment is not active, or no enrolled
 	 * worker can run any configured target — so it waits as a token-free dispatch
 	 * (no worktree, no agent) and is re-evaluated on the same cadence as a
-	 * dependency re-check. **One counter, four wait reasons** (issues #607, #988,
-	 * #1419): the row records `worker-eligibility` when a machine is merely busy or
-	 * offline, `worker-rate-limited` when every candidate has hit its usage limit,
+	 * dependency re-check. **One counter, four bounded wait reasons** (issues #607,
+	 * #988, #1419): the row records `worker-eligibility` when a machine is merely busy
+	 * or offline, `worker-rate-limited` when every candidate has hit its usage limit,
 	 * `admin-worker` when a Resolve problem dispatch waits for a worker owned by a
 	 * project or installation administrator, and `worker-authorization` when only a
 	 * human can clear the refusal, and all four spend this same budget on the same
-	 * cadence. Absent on a fresh webhook;
+	 * cadence. A fifth, `worker-cli-logged-out` (issue #1500), counts here too but is
+	 * never exhausted: it waits for a CLI login without limit, like the preserved pin. Absent on a fresh webhook;
 	 * incremented on each re-check so the wait is bounded and finally surfaces the
 	 * actionable reason instead of polling forever. A separate budget from
 	 * {@link dependencyRecheckAttempt} — an item can wait on both, one after the

@@ -195,6 +195,7 @@ export const queuedWaitReasonSchema = z.enum([
 	'worker-eligibility',
 	'worker-authorization',
 	'worker-rate-limited',
+	'worker-cli-logged-out',
 	'admin-worker',
 	'preserved-worker',
 	'task-in-flight',

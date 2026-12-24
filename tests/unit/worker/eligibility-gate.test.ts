@@ -67,6 +67,8 @@ function makeCandidate(
 		activeRuns?: number;
 		/** Live CLI cool-downs (issue #981) — empty unless a case is about one. */
 		rateLimitedClis?: ReadonlyMap<AgentCli, Date>;
+		/** Live logged-out CLIs (issue #1500) — empty unless a case is about one. */
+		loggedOutClis?: ReadonlySet<AgentCli>;
 		/** The owner's privilege on the project (issue #1419) — a project admin unless a case says otherwise. */
 		ownerPrivilege?: WorkerDispatchCandidate['ownerPrivilege'];
 	} = {},
@@ -121,6 +123,8 @@ function makeCandidate(
 		// Cooling on nothing (issue #981), which is what every case that says nothing
 		// about a usage limit assumes.
 		rateLimitedClis: overrides.rateLimitedClis ?? new Map(),
+		// Logged in everywhere (issue #1500), likewise.
+		loggedOutClis: overrides.loggedOutClis ?? new Set(),
 		ownerPrivilege: overrides.ownerPrivilege ?? 'projectAdmin',
 	};
 }
@@ -214,6 +218,9 @@ describe('isAvailabilityRefusal', () => {
 		// lapses there by itself, so time alone really does clear this — unlike
 		// `worker-draining` below, which a human reverses.
 		'cli-rate-limited',
+		// Issue #1500: the record releases itself, and another machine connecting can
+		// clear the aggregate — so a reconnect should wake the row.
+		'cli-logged-out',
 		// Issue #1419: aggregates over the roster that a qualifying machine enrolling,
 		// connecting or freeing a slot clears.
 		'admin-owned-worker-required',
@@ -1480,6 +1487,123 @@ describe('evaluateDispatchEligibility', () => {
 		});
 	});
 
+	// Issue #1500: a real run reported the machine's CLI is logged out. The pair — not
+	// the machine — is taken out of rotation, and the wait names both.
+	describe('a logged-out CLI (issue #1500)', () => {
+		it('selects a healthy machine below the logged-out one in the worker order', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('w-out', { loggedOutClis: new Set(['claude']) }),
+				makeCandidate('w-healthy'),
+			]);
+
+			expect(
+				await evaluateDispatchEligibility(gateInput({ targets: [{ cli: 'claude' }] })),
+			).toMatchObject({ status: 'selected', selection: { workerId: 'w-healthy' } });
+		});
+
+		it('keeps the same machine routable on its other CLIs', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('w-1', {
+					capabilities: ['claude', 'codex'],
+					loggedOutClis: new Set(['claude']),
+				}),
+			]);
+
+			expect(
+				await evaluateDispatchEligibility(
+					gateInput({ targets: [{ cli: 'claude' }, { cli: 'codex' }] }),
+				),
+			).toMatchObject({
+				status: 'selected',
+				selection: { workerId: 'w-1', cli: 'codex', skippedClis: ['claude'] },
+			});
+		});
+
+		it('refuses with a message naming the worker and the CLI when every candidate is logged out', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('mbp-2', { loggedOutClis: new Set(['claude']) }),
+			]);
+
+			const decision = await evaluateDispatchEligibility(
+				gateInput({ targets: [{ cli: 'claude' }] }),
+			);
+
+			expect(decision).toMatchObject({ status: 'ineligible', reason: 'cli-logged-out' });
+			if (decision.status !== 'ineligible') throw new Error('unreachable');
+			expect(decision.message).toContain("worker 'worker-mbp-2' (claude)");
+			expect(decision.message).toContain('claude auth login');
+			expect(decision.message).toContain('resumes by itself');
+			expect(decision.message).toContain('Other CLIs on the same machine are unaffected');
+			expect(isAvailabilityRefusal(decision.reason)).toBe(true);
+		});
+
+		it('names each logged-out pair once, across targets and machines', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('a', { loggedOutClis: new Set(['claude']) }),
+				makeCandidate('b', {
+					capabilities: ['claude', 'codex'],
+					loggedOutClis: new Set(['claude', 'codex']),
+				}),
+			]);
+
+			const decision = await evaluateDispatchEligibility(
+				gateInput({
+					targets: [{ cli: 'claude' }, { cli: 'codex' }, { cli: 'claude', model: 'x' }],
+				}),
+			);
+
+			if (decision.status !== 'ineligible') throw new Error('unreachable');
+			expect(decision.reason).toBe('cli-logged-out');
+			expect(decision.message).toContain(
+				"worker 'worker-a' (claude), worker 'worker-b' (claude), worker 'worker-b' (codex)",
+			);
+		});
+
+		// A cool-down ends by itself at a known instant — better news than a login.
+		it('aggregates to cli-rate-limited when another machine is merely cooling', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('w-out', { loggedOutClis: new Set(['claude']) }),
+				makeCandidate('w-cooling', {
+					rateLimitedClis: new Map([['claude', new Date('2026-09-15T14:20:00Z')]]),
+				}),
+			]);
+
+			expect(await evaluateDispatchEligibility(gateInput())).toMatchObject({
+				status: 'ineligible',
+				reason: 'cli-rate-limited',
+			});
+		});
+
+		it('aggregates above a structural refusal from another machine', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('w-unenrolled', { enrollment: { status: 'suspended' } }),
+				makeCandidate('w-out', { loggedOutClis: new Set(['claude']) }),
+			]);
+
+			expect(await evaluateDispatchEligibility(gateInput())).toMatchObject({
+				status: 'ineligible',
+				reason: 'cli-logged-out',
+			});
+		});
+
+		// Only `worker-unavailable` is re-framed for a pin: the login is what ends this
+		// wait, so the refusal keeps naming it.
+		it('keeps cli-logged-out for a run pinned to a logged-out machine', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				makeCandidate('w-free'),
+				makeCandidate('w-preserved', { loggedOutClis: new Set(['claude']) }),
+			]);
+
+			const decision = await evaluateDispatchEligibility(
+				gateInput({ preservedWorker: { id: 'w-preserved', name: 'm3_pro_tp' } }),
+			);
+
+			expect(decision).toMatchObject({ status: 'ineligible', reason: 'cli-logged-out' });
+			if (decision.status !== 'ineligible') throw new Error('unreachable');
+			expect(decision.message).toContain("worker 'worker-w-preserved' (claude)");
+		});
+	});
+
 	// Issue #714. A machine holding no checkout of a task's repository can run no phase
 	// of it (a machine may hold several, issue #1056). The gate skips such a machine up front rather than selecting it,
 	// claiming it, and having the worker refuse the assignment terminally (issue #688).
@@ -2029,6 +2153,42 @@ describe('Resolve problem routes by owner privilege (issue #1419)', () => {
 		expect(decision.message).toContain('project administrator');
 		expect(decision.message).toContain('installation administrator');
 		expect(decision.message).toContain('2 enrolled workers owned by other members were');
+	});
+
+	// Issue #1500: the same gate, so Resolve problem is never routed to a logged-out CLI
+	// — not even one on the installation-admin tier it would otherwise wait for.
+	it('skips a logged-out installation-admin worker for another admin-owned one', async () => {
+		listProjectDispatchCandidates.mockResolvedValue([
+			makeCandidate('w-instance', {
+				ownerPrivilege: 'instanceAdmin',
+				loggedOutClis: new Set(['claude']),
+			}),
+			makeCandidate('w-project', { ownerPrivilege: 'projectAdmin' }),
+		]);
+
+		expect(await evaluateDispatchEligibility(resolveInput())).toMatchObject({
+			status: 'selected',
+			selection: { workerId: 'w-project' },
+		});
+	});
+
+	it('waits on cli-logged-out when every admin-owned worker is logged out', async () => {
+		listProjectDispatchCandidates.mockResolvedValue([
+			makeCandidate('w-instance', {
+				ownerPrivilege: 'instanceAdmin',
+				loggedOutClis: new Set(['claude']),
+			}),
+			makeCandidate('w-project', {
+				ownerPrivilege: 'projectAdmin',
+				loggedOutClis: new Set(['claude']),
+			}),
+		]);
+
+		const decision = await evaluateDispatchEligibility(resolveInput());
+
+		expect(decision).toMatchObject({ status: 'ineligible', reason: 'cli-logged-out' });
+		if (decision.status !== 'ineligible') throw new Error('unreachable');
+		expect(decision.message).toContain("worker 'worker-w-project' (claude)");
 	});
 
 	it('prefers an installation-admin-owned worker over an earlier project-admin-owned one', async () => {

@@ -469,13 +469,14 @@ async function checkWorkers(project: ProjectRecord, deps: ReadinessDeps): Promis
 					const verdict = evaluateWorkerEligibility({
 						worker: candidate.worker,
 						enrollment: candidate.enrollment,
-						// Able to serve, not free this minute: capacity and cool-downs are ignored.
+						// Able to serve, not free this minute: capacity, cool-downs and lost logins are ignored.
 						availability: { connected: candidate.availability.connected, activeRuns: 0 },
 						target,
 						phaseDefaultCli: PHASE_DEFAULT_CLI[phase],
 						phase,
 						repository: repo,
 						rateLimitedClis: new Map(),
+						loggedOutClis: new Set(),
 					});
 					if (!verdict.eligible) reasons.add(`${candidate.worker.displayName}: ${verdict.reason}`);
 					return verdict.eligible;

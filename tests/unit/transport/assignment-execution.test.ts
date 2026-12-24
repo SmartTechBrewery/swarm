@@ -1717,7 +1717,40 @@ describe('runAssignmentDbFree', () => {
 		expect(sink.sent.at(-1)).toMatchObject({
 			status: 'failed',
 			error: 'Review agent (claude) exited with code 1 (authentication failed)',
+			// Issue #1500: the structural signal the control plane records the
+			// logged-out (worker, CLI) pair from — never the message text.
+			failureKind: 'auth',
 		});
+		expect(sink.sent.at(-1)?.cancelled).toBeUndefined();
+	});
+
+	// Issue #1500: only the agent CLI's own structural `auth` verdict marks a CLI
+	// logged out. A plain error — or an SCM/PM token failure whose message happens to
+	// say "authentication failed" — settles terminal with no `failureKind` at all.
+	it.each([
+		['a plain error', new Error('boom')],
+		[
+			'an SCM token failure naming authentication',
+			Object.assign(new Error('GitHub API: Bad credentials (authentication failed)'), {
+				status: 401,
+			}),
+		],
+		[
+			'a non-auth agent failure',
+			new AgentRunError(
+				'agent exited with code 1',
+				{ kind: 'error' },
+				agentResult({ exitCode: 1 }),
+			),
+		],
+	])('reports no failureKind on a terminal frame for %s', (_label, err) => {
+		const frame = deferrableOrFailedResult(
+			err,
+			buildTaskAssignment(createMockTaskAssignmentInput({ phase: 'implementation' })),
+		);
+
+		expect(frame.status).toBe('failed');
+		expect(frame.failureKind).toBeUndefined();
 	});
 
 	// Issue #952: the recovery gate is on this host, so its refusal is something only the
