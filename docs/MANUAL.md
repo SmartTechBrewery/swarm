@@ -604,8 +604,12 @@ the **Queue** reads "waiting for a CLI login", and the run's waiting message nam
 each `worker '<name>' (<cli>)` that needs a login and how to restore it (for Claude,
 `claude auth login` on that host, or `claude setup-token` with
 `CLAUDE_CODE_OAUTH_TOKEN`). Log the CLI back in on that machine; nothing needs changing
-in SWARM. The record is re-tested by one real run at most once an hour, so the work
-resumes by itself within that hour of the login returning.
+in SWARM. Every connected worker checks its CLIs' logins every two minutes without
+running an agent (`claude auth status`, `codex login status`, `agy login --status`;
+issue #1501), so SWARM notices within about two minutes, logs "Agent CLI on a worker is
+logged in again", and starts the waiting work at once. A CLI whose login cannot be
+checked (an older binary, or a worker on an older SWARM build) falls back to one real
+run re-testing the login at most once an hour.
 
 **Updating one from the control plane.** A machine can be asked to move its SWARM
 **install root** to a build and restart into it, instead of pulling by hand on every

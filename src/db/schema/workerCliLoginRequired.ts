@@ -21,12 +21,15 @@ import { workers } from './workers.js';
  * CLI never stated. **Not `cli_quotas`** either: that is a probe-derived display
  * snapshot `src/worker/target-selection.ts` warns against routing on.
  *
- * **Why a backstop `recheck_at` at all.** Until a worker-side login check releases
- * the record (phase 2 of #1500), nothing else does, and a row with no expiry would
- * wedge that CLI on that machine forever. The read filters on `recheck_at`, so a
- * lapsed row is invisible: at most one real run per backstop window
- * (`CLI_LOGIN_RECHECK_MS`) re-tests the login, and a still-logged-out CLI simply
- * writes the row again.
+ * **Released by the worker's login check, with a backstop.** A connected worker
+ * asks each CLI it declares whether it is logged in, without an agent turn, and a
+ * successful answer deletes the row (`POST /worker/delivery/cli-login`, issue
+ * #1501) — the primary release. `recheck_at` is the backstop for a CLI that cannot
+ * be checked: a row with no expiry would wedge that CLI on that machine forever.
+ * The read filters on `recheck_at`, so a lapsed row is invisible: at most one real
+ * run per backstop window (`CLI_LOGIN_RECHECK_MS`) re-tests the login, and a
+ * still-logged-out CLI simply writes the row again. A check never creates or
+ * extends a row.
  *
  * Nothing is backfilled: an installation no worker has reported a logged-out CLI
  * on behaves exactly as it did before this table existed.

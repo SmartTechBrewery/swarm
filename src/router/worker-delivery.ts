@@ -85,7 +85,14 @@
  * unserved route is a 404 the daemon survives where an unparseable stream frame
  * closes the socket (`../transport/protocol.ts`).
  *
- * Twenty-one routes, all under `/worker/delivery`:
+ * The `cli-login` route (issue #1501, phase 2 of #1500) shares those
+ * properties too: a daemon asks each agent CLI on its own host whether it is logged
+ * in, and a `loggedIn: true` answer deletes the `worker_cli_login_required` record
+ * a real run's `auth` failure wrote for that worker and CLI — keyed on the worker
+ * the credential resolved to, so no worker can release another's — then wakes the
+ * dispatches waiting on that worker. Anything else it reports changes nothing.
+ *
+ * Twenty-three routes, all under `/worker/delivery`:
  *   - `POST /worker/delivery/review` — submit a review (verdict + body).
  *   - `POST /worker/delivery/pr-comment` — post a top-level PR comment.
  *   - `POST /worker/delivery/pm/move` — move a board card to a canonical status.
@@ -105,6 +112,8 @@
  *   - `POST /worker/delivery/review-ledger/mark` — mark this PR/head's slot submitted.
  *   - `POST /worker/delivery/review-ledger/abandon` — release a pending slot.
  *   - `POST /worker/delivery/quota` — store this worker's own host's CLI quota snapshots.
+ *   - `POST /worker/delivery/cli-login` — release this worker's logged-out CLI records
+ *     its own login check found logged in again, and wake what waited on them.
  *   - `POST /worker/delivery/update-report` — record what became of a requested
  *     self-update, and advance the fleet rollout that was waiting for the answer.
  *   - `POST /worker/delivery/worktree-sweep-report` — record what a machine removed
@@ -122,7 +131,7 @@
  * result is dropped, so nothing would dispatch the follow-up those writes imply,
  * and the card would strand. A call naming no dispatch (a worker predating #1073)
  * and a call naming one this router has no record of are served as before. The
- * three worker-scoped routes act for a machine rather than an assignment, so they
+ * worker-scoped routes act for a machine rather than an assignment, so they
  * are not fenced. Nor is a call for a *trusted* orphan (issue #1076): while its
  * dispatch waits for the automatic retry the late phase may still settle the run, so
  * its board writes are the run's own; the fence applies once the retry takes over.
@@ -147,7 +156,7 @@
  * `handleFindWorkItemForArtifact`, `handleFindPmComment`, `handleCreateWorkItem`, `handleUpdateWorkItem`,
  * `handleAddPmLabel`, `handleAddBlockedBy`, `handleScheduleFollowUpReview`,
  * `handlePriorReview`, `handleMarkReviewVerdict`, `handleAbandonReviewVerdict`,
- * `handleReportCliQuota`, `handleReportWorkerUpdate`, `handleReportWorktreeSweep`) so tests drive them with fake
+ * `handleReportCliQuota`, `handleReportCliLogin`, `handleReportWorkerUpdate`, `handleReportWorktreeSweep`) so tests drive them with fake
  * deps and never need a live
  * router; collaborators default to the real services and are overridden in tests.
  * Credential handling matches the handshake's contract — the raw credential
@@ -168,7 +177,10 @@ import {
 	getPriorSubmittedReview,
 	markReviewVerdictSubmitted,
 } from '../db/repositories/reviewVerdictsRepository.js';
+import { releaseWorkerCliLoggedOut } from '../db/repositories/workerCliLoginRequiredRepository.js';
 import { getEnrollment } from '../db/repositories/workerEnrollmentsRepository.js';
+import { promoteAvailabilityWaitsForWorker } from '../dispatch/dispatcher.js';
+import type { AgentCli } from '../harness/agent-cli.js';
 import type { Worker } from '../identity/worker.js';
 import { isRoutable, type WorkerEnrollment } from '../identity/worker-enrollment.js';
 import {
@@ -219,6 +231,7 @@ import {
 	PostCommentDeliveryRequestSchema,
 	PriorReviewLedgerRequestSchema,
 	ReportCheckoutDiscardDeliveryRequestSchema,
+	ReportCliLoginDeliveryRequestSchema,
 	ReportCliQuotaDeliveryRequestSchema,
 	ReportWorkerUpdateDeliveryRequestSchema,
 	ReportWorktreeSweepDeliveryRequestSchema,
@@ -321,6 +334,18 @@ export interface WorkerDeliveryDeps {
 	 */
 	persistCliQuota: typeof upsertCliQuota;
 	/**
+	 * Delete one worker's logged-out record for one CLI when its login check started
+	 * after the record's last observation (issue #1501); `true` back means a row was
+	 * deleted. Injected so {@link handleReportCliLogin} is testable without a database.
+	 */
+	releaseCliLoggedOut: typeof releaseWorkerCliLoggedOut;
+	/**
+	 * Wake the dispatches waiting on a worker that just became available (issue
+	 * #610) — here, because one of its CLIs is logged in again. Best-effort by
+	 * contract: it swallows its own failures.
+	 */
+	promoteAvailabilityWaits: typeof promoteAvailabilityWaitsForWorker;
+	/**
 	 * Record what a machine reported became of the self-update it was asked for
 	 * (issue #933), defaulted to the service seam this process reaches over
 	 * `DATABASE_URL` — the write a DB-free worker cannot perform itself. `undefined`
@@ -391,6 +416,8 @@ function defaultDeps(): WorkerDeliveryDeps {
 		reviewLedger: { getPriorSubmittedReview, markReviewVerdictSubmitted, abandonReviewVerdict },
 		scheduleFollowUpReview: scheduleFollowUpReviewDefault,
 		persistCliQuota: upsertCliQuota,
+		releaseCliLoggedOut: releaseWorkerCliLoggedOut,
+		promoteAvailabilityWaits: promoteAvailabilityWaitsForWorker,
 		recordWorkerUpdateReport,
 		recordWorktreeSweepReport,
 		settleCheckoutDiscard,
@@ -1405,6 +1432,66 @@ export async function handleReportCliQuota(
 }
 
 /**
+ * Release the logged-out CLI records a worker's **own** login check found logged in
+ * again (issue #1501, phase 2 of #1500), then wake the dispatches waiting on it.
+ *
+ * Attributed exactly like the quota route: every release is keyed on the worker the
+ * *credential* resolved to, and the request carries no worker id, so a daemon can
+ * only ever release its own machine's records. Not project-scoped — a login is a
+ * fact about a machine — so it runs {@link authenticateWorker}.
+ *
+ * Only `loggedIn: true` does anything, and only when the check started after the
+ * record's last observation (the repository's conditional delete). `loggedIn:
+ * false` never creates or extends a record: only a real run's failure does. A
+ * `checkedAt` ahead of this process's clock is clamped to now, so a worker clock
+ * running fast cannot reach past a record observed after this request arrived.
+ *
+ * Waits are promoted once, after every release, and only when something was
+ * released — a worker whose CLIs were all logged in already has nothing waiting on
+ * it for this reason.
+ */
+export async function handleReportCliLogin(
+	deps: WorkerDeliveryDeps,
+	credential: string | undefined,
+	body: unknown,
+	now: () => Date = () => new Date(),
+): Promise<DeliveryResult> {
+	const parsed = ReportCliLoginDeliveryRequestSchema.safeParse(body);
+	if (!parsed.success) return { status: 400, json: { reason: 'invalid delivery request' } };
+	const request = parsed.data;
+
+	if (request.protocolVersion !== TRANSPORT_PROTOCOL_VERSION)
+		return {
+			status: 400,
+			json: { reason: 'unsupported protocol version', protocolVersion: TRANSPORT_PROTOCOL_VERSION },
+		};
+
+	const authed = await authenticateWorker(deps, credential);
+	if ('status' in authed) return authed;
+
+	const released: AgentCli[] = [];
+	for (const result of request.results) {
+		if (!result.loggedIn) continue;
+		const receivedAt = now();
+		const reported = new Date(result.checkedAt);
+		const checkedAt = reported.getTime() > receivedAt.getTime() ? receivedAt : reported;
+		if (
+			await deps.releaseCliLoggedOut({ workerId: authed.worker.id, cli: result.cli, checkedAt })
+		) {
+			released.push(result.cli);
+			logger.info('Agent CLI on a worker is logged in again — returning it to rotation', {
+				worker: authed.worker.displayName,
+				workerId: authed.worker.id,
+				cli: result.cli,
+			});
+		}
+	}
+	if (released.length > 0)
+		await deps.promoteAvailabilityWaits(authed.worker.id, 'cli-login-restored');
+	return { status: 200, json: { released } };
+}
+
+/**
  * Record what a machine reported became of the self-update it was asked for (issue
  * #933).
  *
@@ -1684,6 +1771,12 @@ export function registerWorkerDelivery(
 	app.post('/worker/delivery/quota', async (c) => {
 		const credential = extractBearerCredential(c.req.header('authorization'));
 		const result = await handleReportCliQuota(deps, credential, await parseBody(c));
+		return c.json(result.json, result.status);
+	});
+
+	app.post('/worker/delivery/cli-login', async (c) => {
+		const credential = extractBearerCredential(c.req.header('authorization'));
+		const result = await handleReportCliLogin(deps, credential, await parseBody(c));
 		return c.json(result.json, result.status);
 	});
 

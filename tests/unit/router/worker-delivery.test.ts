@@ -26,6 +26,7 @@ import {
 	handlePostComment,
 	handlePriorReview,
 	handleReportCheckoutDiscard,
+	handleReportCliLogin,
 	handleReportCliQuota,
 	handleReportWorkerUpdate,
 	handleReportWorktreeSweep,
@@ -150,6 +151,8 @@ function makeDeps(overrides: Partial<WorkerDeliveryDeps> = {}): WorkerDeliveryDe
 		reviewLedger: makeReviewLedger(),
 		scheduleFollowUpReview: vi.fn().mockResolvedValue(undefined),
 		persistCliQuota: vi.fn().mockResolvedValue(undefined),
+		releaseCliLoggedOut: vi.fn().mockResolvedValue(false),
+		promoteAvailabilityWaits: vi.fn().mockResolvedValue(0),
 		recordWorkerUpdateReport: vi.fn().mockResolvedValue(makeWorker()),
 		recordWorktreeSweepReport: vi.fn().mockResolvedValue(makeWorker()),
 		settleCheckoutDiscard: vi.fn().mockResolvedValue(true),
@@ -1595,6 +1598,132 @@ describe('handleScheduleFollowUpReview', () => {
 			).status,
 		).toBe(400);
 		expect(deps.scheduleFollowUpReview).not.toHaveBeenCalled();
+	});
+});
+
+describe('handleReportCliLogin', () => {
+	const CHECKED_AT = '2026-12-24T12:00:00.000Z';
+	const RECEIVED_AT = new Date('2026-12-24T12:00:05.000Z');
+
+	function loginBody(overrides: Record<string, unknown> = {}) {
+		return {
+			results: [{ cli: 'claude', loggedIn: true, checkedAt: CHECKED_AT }],
+			protocolVersion: TRANSPORT_PROTOCOL_VERSION,
+			...overrides,
+		};
+	}
+
+	function report(deps: WorkerDeliveryDeps, body: unknown, credential = CREDENTIAL) {
+		return handleReportCliLogin(deps, credential, body, () => RECEIVED_AT);
+	}
+
+	it('releases the record a logged-in check answers for and wakes the waiting dispatches', async () => {
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(true) });
+
+		const result = await report(deps, loginBody());
+
+		expect(result).toEqual({ status: 200, json: { released: ['claude'] } });
+		expect(deps.releaseCliLoggedOut).toHaveBeenCalledWith({
+			workerId: WORKER_ID,
+			cli: 'claude',
+			checkedAt: new Date(CHECKED_AT),
+		});
+		expect(deps.promoteAvailabilityWaits).toHaveBeenCalledTimes(1);
+		expect(deps.promoteAvailabilityWaits).toHaveBeenCalledWith(WORKER_ID, 'cli-login-restored');
+	});
+
+	it('keeps a record observed after the check started, and wakes nothing', async () => {
+		// The repository's conditional delete refuses a stale `checkedAt`.
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(false) });
+
+		const result = await report(deps, loginBody());
+
+		expect(result).toEqual({ status: 200, json: { released: [] } });
+		expect(deps.promoteAvailabilityWaits).not.toHaveBeenCalled();
+	});
+
+	it('treats a logged-out answer as a no-op', async () => {
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(true) });
+
+		const result = await report(
+			deps,
+			loginBody({ results: [{ cli: 'codex', loggedIn: false, checkedAt: CHECKED_AT }] }),
+		);
+
+		expect(result).toEqual({ status: 200, json: { released: [] } });
+		expect(deps.releaseCliLoggedOut).not.toHaveBeenCalled();
+		expect(deps.promoteAvailabilityWaits).not.toHaveBeenCalled();
+	});
+
+	it("releases only the authenticated worker's records, whatever worker the body names", async () => {
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(true) });
+
+		await report(deps, loginBody({ workerId: '99999999-9999-4999-8999-999999999999' }));
+
+		expect(deps.releaseCliLoggedOut).toHaveBeenCalledWith(
+			expect.objectContaining({ workerId: WORKER_ID }),
+		);
+		expect(deps.promoteAvailabilityWaits).toHaveBeenCalledWith(WORKER_ID, 'cli-login-restored');
+	});
+
+	it('clamps a checkedAt ahead of this clock to the moment the report arrived', async () => {
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(true) });
+
+		await report(
+			deps,
+			loginBody({
+				results: [{ cli: 'claude', loggedIn: true, checkedAt: '2026-12-24T13:00:00.000Z' }],
+			}),
+		);
+
+		expect(deps.releaseCliLoggedOut).toHaveBeenCalledWith(
+			expect.objectContaining({ checkedAt: RECEIVED_AT }),
+		);
+	});
+
+	it('wakes waits once for several released CLIs', async () => {
+		const deps = makeDeps({ releaseCliLoggedOut: vi.fn().mockResolvedValue(true) });
+
+		const result = await report(
+			deps,
+			loginBody({
+				results: [
+					{ cli: 'claude', loggedIn: true, checkedAt: CHECKED_AT },
+					{ cli: 'codex', loggedIn: true, checkedAt: CHECKED_AT },
+				],
+			}),
+		);
+
+		expect(result.json).toEqual({ released: ['claude', 'codex'] });
+		expect(deps.promoteAvailabilityWaits).toHaveBeenCalledTimes(1);
+	});
+
+	it('is 401 and releases nothing for an unknown credential', async () => {
+		const deps = makeDeps({ resolveWorkerByCredential: vi.fn().mockResolvedValue(undefined) });
+
+		const result = await report(deps, loginBody(), 'bogus');
+
+		expect(result).toEqual({ status: 401, json: { authenticated: false } });
+		expect(deps.releaseCliLoggedOut).not.toHaveBeenCalled();
+	});
+
+	it('is 400 for a malformed body', async () => {
+		const deps = makeDeps();
+
+		const result = await report(
+			deps,
+			loginBody({ results: [{ cli: 'claude', loggedIn: 'yes', checkedAt: CHECKED_AT }] }),
+		);
+
+		expect(result.status).toBe(400);
+		expect(deps.releaseCliLoggedOut).not.toHaveBeenCalled();
+	});
+
+	it('needs no project enrollment — a login describes a machine', async () => {
+		const deps = makeDeps({ findEnrollment: vi.fn().mockResolvedValue(undefined) });
+
+		expect((await report(deps, loginBody())).status).toBe(200);
+		expect(deps.findEnrollment).not.toHaveBeenCalled();
 	});
 });
 

@@ -7,6 +7,7 @@ import {
 	CLI_LOGIN_RECHECK_MS,
 	listActiveWorkerCliLoggedOut,
 	recordWorkerCliLoggedOut,
+	releaseWorkerCliLoggedOut,
 } from '../../../src/db/repositories/workerCliLoginRequiredRepository.js';
 import { createWorker, removeWorker } from '../../../src/db/repositories/workersRepository.js';
 import { workerCliLoginRequired } from '../../../src/db/schema/workerCliLoginRequired.js';
@@ -129,6 +130,45 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 			expect(live.get(workerId)).toEqual(new Set(['claude', 'codex']));
 			expect(live.get(otherWorkerId)).toEqual(new Set(['claude']));
 			expect(await listActiveWorkerCliLoggedOut([], NOW)).toEqual(new Map());
+		});
+
+		// Issue #1501: the worker's login check is the primary release.
+		it('releases a row the login check started after, leaving the worker’s other CLIs', async () => {
+			await recordWorkerCliLoggedOut({ workerId, cli: 'claude', observedAt: NOW });
+			await recordWorkerCliLoggedOut({ workerId, cli: 'codex', observedAt: NOW });
+
+			const released = await releaseWorkerCliLoggedOut({
+				workerId,
+				cli: 'claude',
+				checkedAt: TEN_MINUTES_LATER,
+			});
+
+			expect(released).toBe(true);
+			expect(await listActiveWorkerCliLoggedOut([workerId], NOW)).toEqual(
+				new Map([[workerId, new Set(['codex'])]]),
+			);
+		});
+
+		it('keeps a row observed at or after the check started', async () => {
+			await recordWorkerCliLoggedOut({ workerId, cli: 'claude', observedAt: NOW });
+			await recordWorkerCliLoggedOut({ workerId, cli: 'claude', observedAt: TEN_MINUTES_LATER });
+
+			expect(await releaseWorkerCliLoggedOut({ workerId, cli: 'claude', checkedAt: NOW })).toBe(
+				false,
+			);
+			expect(
+				await releaseWorkerCliLoggedOut({ workerId, cli: 'claude', checkedAt: TEN_MINUTES_LATER }),
+			).toBe(false);
+			expect(await rowFor(workerId)).toMatchObject({ lastObservedAt: TEN_MINUTES_LATER });
+		});
+
+		it('never releases another worker’s row', async () => {
+			await recordWorkerCliLoggedOut({ workerId: otherWorkerId, cli: 'claude', observedAt: NOW });
+
+			expect(
+				await releaseWorkerCliLoggedOut({ workerId, cli: 'claude', checkedAt: TEN_MINUTES_LATER }),
+			).toBe(false);
+			expect(await rowFor(otherWorkerId)).toBeDefined();
 		});
 
 		it('cascades a deregistered worker’s rows away with it', async () => {
