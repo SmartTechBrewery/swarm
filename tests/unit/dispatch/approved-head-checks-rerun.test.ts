@@ -871,6 +871,13 @@ describe('failureMateriallyChanged', () => {
 		expect(failureMateriallyChanged(judged('Lint'), latest('Lint', 3), 'other-head')).toBe(false);
 		expect(failureMateriallyChanged(judged('Lint'), latest(null, 1), 'other-head')).toBe(false);
 	});
+
+	it('treats an episode opened on a lost runner as naming no step to differ from (issue #1492)', () => {
+		expect(failureMateriallyChanged(judged(null), latest('Test', 1), 'other-head')).toBe(false);
+		expect(failureMateriallyChanged(judged(null), latest('Test', 3), 'other-head')).toBe(false);
+		// The same-head (#1474) reading is unchanged: a newer attempt failing a step is a change.
+		expect(failureMateriallyChanged(judged(null), latest('Test', 2))).toBe(true);
+	});
 });
 
 describe('describeVerdictAgainstLatest', () => {

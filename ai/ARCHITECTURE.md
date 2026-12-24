@@ -1311,8 +1311,10 @@ re-route to Respond-to-CI, the operator notice, and Resolve problem's red-head
 leg, which finds no observation to skip it on. That holds for the repair pull
 request's own head too, even where its task link is not yet recorded. No
 signature on either side (a provider that reports no steps, an episode opened
-before `0107`, a failed read) or no failed step on this head (a lost runner)
-keeps the absorption unconditional. Still one episode per check: a head that
+before `0107`, a failed read) or no failed step on either side (a lost runner —
+on this head, or on the head whose sighting opened the episode, which stamps a
+signature with a `null` step that the `other-head` comparison treats as naming
+no step) keeps the absorption unconditional. Still one episode per check: a head that
 fails differently opens no second, concurrent episode.
 
 **A provider that cannot update a branch has a SWARM worker do it (issue #1117,

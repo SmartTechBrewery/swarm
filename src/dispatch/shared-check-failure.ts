@@ -55,8 +55,8 @@
  *   names a different concrete failed step ({@link headFailsDifferently}) is not
  *   absorbed: its check is neither recorded nor answered shared, so the policy
  *   judges it per head — re-runs, #1474's failure-change re-route to Respond-to-CI
- *   — the repair's own head included. No signature on either side keeps the
- *   absorption unconditional.
+ *   — the repair's own head included. No signature on either side, or no failed
+ *   step on either side (a lost runner), keeps the absorption unconditional.
  *
  * - **Base advanced (issue #1471, phase 2).** The base-branch-health sweep
  *   (`./base-branch-health.ts`) hands every pass's base head to
@@ -357,8 +357,9 @@ function headSignatureReader(input: NoteAdjudicatedCheckFailuresInput): HeadSign
  * comparison across heads (`failureMateriallyChanged`, `other-head`). Such a head
  * is a new failure the episode's report does not speak for, so it is diagnosed
  * per head — Respond-to-CI, then #1474's failure-change re-route — rather than
- * absorbed. With no signature on either side, or no step failing on this head,
- * it is absorbed as before.
+ * absorbed. With no signature on either side, or no step failing on either side
+ * (a lost runner on this head or on the one that opened the episode), it is
+ * absorbed as before.
  */
 async function headFailsDifferently(
 	input: NoteAdjudicatedCheckFailuresInput,

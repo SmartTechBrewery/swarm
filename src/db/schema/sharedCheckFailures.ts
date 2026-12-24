@@ -79,7 +79,9 @@ export const sharedCheckFailureObservations = pgTable(
  * head whose sighting opened it, written with the row. A head failing the same
  * check in a different concrete step is not absorbed into the episode and is
  * judged per head instead. `null` when the provider reported no steps, which
- * keeps the absorption unconditional.
+ * keeps the absorption unconditional — and so does a signature whose step is
+ * `null` (the opening head's attempt was a lost runner): a lost runner on either
+ * side names no step to compare.
  */
 export const sharedCheckFailureEpisodes = pgTable(
 	'shared_check_failure_episodes',

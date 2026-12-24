@@ -59,7 +59,10 @@ export function failureSignatureOf(
  * judged one *is* the judged one. `other-head` compares another head's failure
  * with a shared check failure episode's (issue #1492): attempt numbers count one
  * head's re-runs only, so they are not compared, and a concrete step other than
- * the episode's is a different failure whatever its attempt. Read by both
+ * the episode's is a different failure whatever its attempt. A lost runner on
+ * either side is no evidence there: an episode that opened on an attempt with no
+ * failed step names no step to differ from, so it absorbs every head's failure of
+ * that check, as an unsigned episode does. Read by both
  * `./approved-head-checks-rerun.ts` and `./shared-check-failure.ts`.
  */
 export function failureMateriallyChanged(
@@ -71,7 +74,9 @@ export function failureMateriallyChanged(
 		if (typeof failedStep !== 'string') return false;
 		const judged = adjudicated.find((entry) => entry.check === check);
 		if (!judged) return true;
-		const later = scope === 'other-head' || attempt > judged.attempt;
-		return later && failedStep !== judged.failedStep;
+		if (scope === 'other-head') {
+			return typeof judged.failedStep === 'string' && failedStep !== judged.failedStep;
+		}
+		return attempt > judged.attempt && failedStep !== judged.failedStep;
 	});
 }

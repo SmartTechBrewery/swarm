@@ -479,6 +479,22 @@ describe('noteAdjudicatedCheckFailures', () => {
 			);
 		});
 
+		it('absorbs a head failing a concrete step when the episode opened on a lost runner', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([
+				{ ...EPISODE, failureSignature: [{ check: 'Verify', attempt: 1, failedStep: null }] },
+			]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run unit tests', 1));
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+			expect(deps.recordCheckFailureObservations).toHaveBeenCalledWith(
+				expect.objectContaining({ prNumber: '12', headSha: 'h12' }),
+				['Verify'],
+			);
+		});
+
 		it('absorbs as before when the episode has no signature, without reading the head', async () => {
 			deps.findStandingEpisodes.mockResolvedValue([EPISODE]);
 			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run integration tests'));
