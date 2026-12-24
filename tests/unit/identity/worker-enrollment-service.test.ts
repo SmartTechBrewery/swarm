@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { WorkerCliLoggedOut } from '@/db/repositories/workerCliLoginRequiredRepository.js';
 import type { WorkerCliRateLimit } from '@/db/repositories/workerCliRateLimitsRepository.js';
 import type { AgentCli } from '@/harness/agent-cli.js';
 
@@ -112,9 +113,15 @@ vi.mock('@/db/repositories/workerCliRateLimitsRepository.js', () => ({
 const listActiveWorkerCliLoggedOut = vi.fn<
 	(workerIds: string[], asOf?: Date) => Promise<Map<string, Set<AgentCli>>>
 >(async () => new Map());
+// Its read-model sibling (issue #1503), which the roster and detail views carry.
+const listActiveCliLoggedOutForWorkers = vi.fn<
+	(workerIds: string[], asOf?: Date) => Promise<Map<string, WorkerCliLoggedOut[]>>
+>(async () => new Map());
 vi.mock('@/db/repositories/workerCliLoginRequiredRepository.js', () => ({
 	listActiveWorkerCliLoggedOut: (...args: [string[], (Date | undefined)?]) =>
 		listActiveWorkerCliLoggedOut(...args),
+	listActiveCliLoggedOutForWorkers: (...args: [string[], (Date | undefined)?]) =>
+		listActiveCliLoggedOutForWorkers(...args),
 }));
 // Spread the real module and override the one export: `WorkerBuildSchema` beside it
 // is what `@/identity/worker.js` parses rows with, so a factory returning only the
@@ -191,6 +198,18 @@ function makeOwner(overrides: Partial<SwarmUser> = {}): SwarmUser {
 		instanceAdmin: false,
 		createdAt: new Date('2026-01-01T00:00:00Z'),
 		updatedAt: new Date('2026-01-01T00:00:00Z'),
+		...overrides,
+	};
+}
+
+function loggedOutRecord(overrides: Partial<WorkerCliLoggedOut> = {}): WorkerCliLoggedOut {
+	return {
+		workerId: WORKER_ID,
+		cli: 'claude',
+		observedAt: new Date('2026-07-01T11:00:00Z'),
+		lastObservedAt: new Date('2026-07-01T11:30:00Z'),
+		detail: null,
+		projectId: null,
 		...overrides,
 	};
 }
@@ -943,6 +962,47 @@ describe('listDashboardWorkers (issue #133)', () => {
 			expect(view.currentRun).toBeNull();
 		});
 
+		// Review of #1506: a logged-out CLI's `detail` is the recording run's headline
+		// (phase, task id, PR number), so it is withheld exactly as `currentRun` is.
+		it('withholds a logged-out CLI’s run headline recorded by a project outside the viewer’s scope', async () => {
+			listAllWorkers.mockResolvedValue([makeWorker()]);
+			listEnrollmentsForWorker.mockResolvedValue([
+				makeEnrollment({ projectId: 'proj-a' }),
+				makeEnrollment({ id: 'e2', projectId: 'proj-secret' }),
+			]);
+			getUserById.mockResolvedValue(makeOwner());
+			getLiveSessionForWorker.mockResolvedValue(undefined);
+			getRetainedSessionForWorker.mockResolvedValue(undefined);
+			const records = [
+				loggedOutRecord({ cli: 'antigravity', detail: 'own headline', projectId: 'proj-a' }),
+				loggedOutRecord({
+					cli: 'claude',
+					detail: "secret for task 'VT-1538'",
+					projectId: 'proj-secret',
+				}),
+				loggedOutRecord({ cli: 'codex', detail: 'unattributed headline', projectId: null }),
+			];
+			listActiveCliLoggedOutForWorkers
+				.mockResolvedValueOnce(new Map([[WORKER_ID, records]]))
+				.mockResolvedValueOnce(new Map([[WORKER_ID, records]]));
+
+			const [scoped] = await listDashboardWorkers(['proj-a']);
+			// Which CLI is logged out, and since when, is machine data and stays visible.
+			expect(scoped.loginRequiredClis.map((r) => [r.cli, r.detail])).toEqual([
+				['antigravity', 'own headline'],
+				['claude', null],
+				['codex', null],
+			]);
+			expect(scoped.loginRequiredClis[1].observedAt).toEqual(records[1].observedAt);
+
+			const [admin] = await listDashboardWorkers(null);
+			expect(admin.loginRequiredClis.map((r) => r.detail)).toEqual([
+				'own headline',
+				"secret for task 'VT-1538'",
+				'unattributed headline',
+			]);
+		});
+
 		it('returns nothing — and reads no workers — for a viewer with no accessible project', async () => {
 			expect(await listDashboardWorkers([])).toEqual([]);
 			expect(listAllWorkers).not.toHaveBeenCalled();
@@ -974,8 +1034,29 @@ describe('listDashboardWorkers (issue #133)', () => {
 			]),
 		);
 
+		// And a live logged-out CLI (issue #1503), for the same reason.
+		listActiveCliLoggedOutForWorkers.mockResolvedValueOnce(
+			new Map([
+				[
+					WORKER_ID,
+					[
+						{
+							workerId: WORKER_ID,
+							cli: 'codex' as AgentCli,
+							observedAt: new Date('2026-07-01T11:00:00Z'),
+							lastObservedAt: new Date('2026-07-01T11:30:00Z'),
+							detail: 'exited with code 1 (authentication failed)',
+							projectId: 'proj-a',
+						},
+					],
+				],
+			]),
+		);
+
 		const [view] = await listDashboardWorkers(null);
 
+		expect(listActiveCliLoggedOutForWorkers).toHaveBeenCalledTimes(1);
+		expect(view.loginRequiredClis.map((record) => record.cli)).toEqual(['codex']);
 		expect(Object.keys(view).sort()).toEqual(
 			[
 				'capabilities',
@@ -989,6 +1070,9 @@ describe('listDashboardWorkers (issue #133)', () => {
 				// observation rather than an operator's statement: a CLI identifier, two
 				// instants, and the CLI's verbatim reset text. Nothing about what ran.
 				'rateLimits',
+				// Non-secret too (issue #1503): a CLI identifier, two instants, and the
+				// run's own headline — the login an operator has to restore on that host.
+				'loginRequiredClis',
 				'enrollments',
 				'lastSeenAt',
 				'owner',
@@ -1933,6 +2017,27 @@ describe('getDashboardWorkerDetail (issue #477)', () => {
 		expect(detail?.ownerUserId).toBe(OWNER_ID);
 	});
 
+	// Issue #1503: the detail view carries the machine's live logged-out CLIs, read
+	// for that one machine only.
+	it('carries the machine’s live logged-out CLIs', async () => {
+		getWorkerById.mockResolvedValue(makeWorker());
+		listEnrollmentsForWorker.mockResolvedValue([makeEnrollment()]);
+		const record = {
+			workerId: WORKER_ID,
+			cli: 'claude' as AgentCli,
+			observedAt: new Date('2026-07-01T11:00:00Z'),
+			lastObservedAt: new Date('2026-07-01T11:30:00Z'),
+			detail: null,
+			projectId: null,
+		};
+		listActiveCliLoggedOutForWorkers.mockResolvedValueOnce(new Map([[WORKER_ID, [record]]]));
+
+		const detail = await getDashboardWorkerDetail(WORKER_ID, null);
+
+		expect(listActiveCliLoggedOutForWorkers).toHaveBeenCalledWith([WORKER_ID]);
+		expect(detail?.loginRequiredClis).toEqual([record]);
+	});
+
 	// Issue #946 — the roster phase 1 unlocked: one worker per repository, several per
 	// project. The detail read model must carry the whole list, or the screen would tell
 	// a correctly enrolled worker on the project's *second* repository that it cannot
@@ -2075,6 +2180,44 @@ describe('getDashboardWorkerDetail (issue #477)', () => {
 
 		expect(detail?.workerId).toBe(WORKER_ID);
 		expect(detail?.enrollments).toEqual([]);
+	});
+
+	// Review of #1506: the detail view applies the same rule, including the owner
+	// reading their machine with no visible enrollment at all.
+	it('withholds a logged-out CLI’s run headline from an inaccessible project on the detail view', async () => {
+		getWorkerById.mockResolvedValue(makeWorker());
+		listEnrollmentsForWorker.mockResolvedValue([
+			makeEnrollment({ projectId: 'proj-a' }),
+			makeEnrollment({ id: 'e2', projectId: 'proj-secret' }),
+		]);
+		const records = [
+			loggedOutRecord({ cli: 'claude', detail: 'secret for PR #42', projectId: 'proj-secret' }),
+			loggedOutRecord({ cli: 'codex', detail: 'own headline', projectId: 'proj-a' }),
+		];
+		listActiveCliLoggedOutForWorkers
+			.mockResolvedValueOnce(new Map([[WORKER_ID, records]]))
+			.mockResolvedValueOnce(new Map([[WORKER_ID, records]]));
+
+		const scoped = await getDashboardWorkerDetail(WORKER_ID, ['proj-a']);
+		expect(scoped?.loginRequiredClis.map((r) => r.detail)).toEqual([null, 'own headline']);
+
+		const admin = await getDashboardWorkerDetail(WORKER_ID, null);
+		expect(admin?.loginRequiredClis.map((r) => r.detail)).toEqual([
+			'secret for PR #42',
+			'own headline',
+		]);
+	});
+
+	it('withholds every attributed run headline from an owner with no visible enrollment', async () => {
+		getWorkerById.mockResolvedValue(makeWorker());
+		listEnrollmentsForWorker.mockResolvedValue([makeEnrollment({ projectId: 'proj-secret' })]);
+		listActiveCliLoggedOutForWorkers.mockResolvedValueOnce(
+			new Map([[WORKER_ID, [loggedOutRecord({ detail: 'secret', projectId: 'proj-secret' })]]]),
+		);
+
+		const detail = await getDashboardWorkerDetail(WORKER_ID, ['proj-a'], OWNER_ID);
+
+		expect(detail?.loginRequiredClis.map((r) => [r.cli, r.detail])).toEqual([['claude', null]]);
 	});
 
 	it('shows an administrator a registered-but-un-enrolled machine', async () => {

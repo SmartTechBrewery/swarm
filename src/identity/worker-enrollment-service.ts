@@ -73,7 +73,11 @@ import { listMembersForProject } from '../db/repositories/projectMembersReposito
 import { findProjectRecordByIdFromDb } from '../db/repositories/projectsRepository.js';
 import { getRunByIdFromDb, isPipelineRun } from '../db/repositories/runsRepository.js';
 import { getUserById } from '../db/repositories/usersRepository.js';
-import { listActiveWorkerCliLoggedOut } from '../db/repositories/workerCliLoginRequiredRepository.js';
+import {
+	listActiveCliLoggedOutForWorkers,
+	listActiveWorkerCliLoggedOut,
+	type WorkerCliLoggedOut,
+} from '../db/repositories/workerCliLoginRequiredRepository.js';
 import {
 	listActiveCliRateLimitsForWorker,
 	listActiveCliRateLimitsForWorkers,
@@ -650,6 +654,19 @@ export interface DashboardWorkerView {
 	 */
 	rateLimits: WorkerCliRateLimit[];
 	/**
+	 * The machine's **live logged-out CLIs** (issue #1503, over issue #1500's record)
+	 * — one entry per CLI whose own run said it is not logged in and whose backstop
+	 * has not lapsed, `[]` when every CLI is logged in as far as SWARM knows.
+	 *
+	 * Beside `rateLimits` rather than folded into it: a cool-down ends by itself at an
+	 * instant the CLI named, while a lost login ends only when a human logs the CLI
+	 * back in on that host — so this one *is* an action item, and the Workers screen
+	 * says so. Non-secret: a CLI identifier, two instants, and the run's headline.
+	 * Batched for the roster exactly as `rateLimits` is
+	 * (`listActiveCliLoggedOutForWorkers`), never one read per row.
+	 */
+	loginRequiredClis: WorkerCliLoggedOut[];
+	/**
 	 * The SWARM build the machine's daemon declared it is running (issue #925) — the
 	 * commit its install root is on (or was stamped with, issue #1285) plus the dirty
 	 * flag — or `null` when it declared none (a machine that never connected, a daemon
@@ -876,7 +893,8 @@ export type DashboardProjectScope = string[] | null;
  * released worker keeps its last heartbeat), and `currentRun` is exposed only
  * while that run is actually `running` **and** belongs to a project in scope —
  * an in-flight run from an inaccessible project never leaks through a worker the
- * viewer happens to share another project with.
+ * viewer happens to share another project with. A logged-out CLI's `detail` (the
+ * recording run's headline) is withheld by the same rule.
  */
 export async function listDashboardWorkers(
 	projectScope: DashboardProjectScope,
@@ -893,6 +911,8 @@ export async function listDashboardWorkers(
 	// N+1 on a screen that polls, and rows judged `asOf` different instants would let
 	// one lapsing mid-roster render inconsistently.
 	const rateLimits = await listActiveCliRateLimitsForWorkers(allWorkers.map((w) => w.id));
+	// The same one-query-per-roster read for logged-out CLIs (issue #1503).
+	const loggedOut = await listActiveCliLoggedOutForWorkers(allWorkers.map((w) => w.id));
 	const views: DashboardWorkerView[] = [];
 	for (const worker of allWorkers) {
 		const enrollments = await listEnrollmentsForWorker(worker.id);
@@ -909,6 +929,7 @@ export async function listDashboardWorkers(
 				accessible,
 				controlPlaneBuild,
 				rateLimits.get(worker.id) ?? [],
+				loggedOut.get(worker.id) ?? [],
 			),
 		);
 	}
@@ -1000,6 +1021,7 @@ export async function getDashboardWorkerDetail(
 		accessible,
 		controlPlaneBuild,
 		await listActiveCliRateLimitsForWorker(worker.id),
+		(await listActiveCliLoggedOutForWorkers([worker.id])).get(worker.id) ?? [],
 	);
 	return {
 		...row,
@@ -1055,6 +1077,7 @@ async function assembleDashboardWorker(
 	accessible: Set<string> | null,
 	controlPlaneBuild: WorkerBuild | undefined,
 	rateLimits: WorkerCliRateLimit[],
+	loginRequiredClis: WorkerCliLoggedOut[],
 ): Promise<DashboardWorkerView> {
 	const ownerUser = await getUserById(worker.ownerUserId);
 	const liveSession = await getLiveSessionForWorker(worker.id);
@@ -1080,6 +1103,7 @@ async function assembleDashboardWorker(
 		// about in one query, so an assembler-side read would re-introduce the N+1 the
 		// batched repository read exists to avoid.
 		rateLimits,
+		loginRequiredClis: withholdInaccessibleLoginDetail(loginRequiredClis, accessible),
 		build: worker.build,
 		version: worker.version,
 		buildIsCurrent: buildMatchesControlPlane(worker.build, controlPlaneBuild),
@@ -1094,6 +1118,27 @@ async function assembleDashboardWorker(
 			allowedClis: enrollment.allowedClis,
 		})),
 	};
+}
+
+/**
+ * A machine's logged-out CLIs as a viewer in `accessible` may see them (issue #1503).
+ * Which CLI is logged out, and since when, is a fact about the machine and stays
+ * visible to everyone who may see the worker. `detail` is not: it is the recording
+ * run's headline, naming that project's phase and task or pull request, so — exactly
+ * as `currentRun` is withheld — it is nulled for a restricted viewer unless the
+ * recording dispatch's project is in scope. A record whose dispatch is unknown or
+ * gone cannot be attributed, so it is withheld too. An administrator sees it all.
+ */
+function withholdInaccessibleLoginDetail(
+	records: WorkerCliLoggedOut[],
+	accessible: Set<string> | null,
+): WorkerCliLoggedOut[] {
+	if (!accessible) return records;
+	return records.map((record) =>
+		record.projectId !== null && accessible.has(record.projectId)
+			? record
+			: { ...record, detail: null },
+	);
 }
 
 async function getIfRunningAndAccessible(

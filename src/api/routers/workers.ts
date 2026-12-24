@@ -9,6 +9,7 @@ import {
 	getUserById,
 	listUsers,
 } from '../../db/repositories/usersRepository.js';
+import type { WorkerCliLoggedOut } from '../../db/repositories/workerCliLoginRequiredRepository.js';
 import {
 	extendWorkerCliRateLimits,
 	listActiveCliRateLimitsForWorkers,
@@ -454,6 +455,19 @@ function serializeWorkerRateLimits(rateLimits: WorkerCliRateLimit[]) {
 }
 
 /**
+ * The wire form of a machine's live logged-out CLIs (issue #1503) — ISO instants,
+ * and no `workerId`, for the reasons {@link serializeWorkerRateLimits} gives.
+ */
+function serializeWorkerLoginRequiredClis(records: WorkerCliLoggedOut[]) {
+	return records.map((record) => ({
+		cli: record.cli,
+		observedAt: record.observedAt.toISOString(),
+		lastObservedAt: record.lastObservedAt.toISOString(),
+		detail: record.detail,
+	}));
+}
+
+/**
  * The non-secret {@link RosterOwner} the rosters and both fan-out reports label a
  * machine's owner with — an identity, never a credential.
  */
@@ -736,6 +750,7 @@ export const workersRouter = router({
 				lastSeenAt: worker.lastSeenAt?.toISOString() ?? null,
 				drainingSince: worker.drainingSince?.toISOString() ?? null,
 				rateLimits: serializeWorkerRateLimits(worker.rateLimits),
+				loginRequiredClis: serializeWorkerLoginRequiredClis(worker.loginRequiredClis),
 				update: serializeWorkerUpdate(worker.update),
 			}));
 		}),
@@ -808,6 +823,7 @@ export const workersRouter = router({
 				lastSeenAt: detail.lastSeenAt?.toISOString() ?? null,
 				drainingSince: detail.drainingSince?.toISOString() ?? null,
 				rateLimits: serializeWorkerRateLimits(detail.rateLimits),
+				loginRequiredClis: serializeWorkerLoginRequiredClis(detail.loginRequiredClis),
 				update: serializeWorkerUpdate(detail.update),
 				viewerIsOwner,
 				enrollments,

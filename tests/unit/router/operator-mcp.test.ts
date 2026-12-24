@@ -403,6 +403,7 @@ function workerRow(workerId: string, displayName: string, rateLimits: (typeof CO
 		drainingSince: null,
 		currentRun: null,
 		rateLimits,
+		loginRequiredClis: [],
 		update: null,
 	};
 }

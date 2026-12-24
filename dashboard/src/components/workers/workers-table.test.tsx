@@ -92,6 +92,7 @@ function makeWorker(overrides: Partial<WorkerRow> = {}): WorkerRow {
 		// No live CLI cool-down (issue #988) — the marked exception is a machine whose
 		// own CLI reported a spent usage allowance.
 		rateLimits: [],
+		loginRequiredClis: [],
 		// Never asked to update (issue #978) — the `Updating` mark's absent case.
 		update: null,
 		currentRun: null,
@@ -227,6 +228,32 @@ describe('WorkersTable connectivity (issue #133)', () => {
 	it('marks nothing for a machine that is in the pool', () => {
 		renderTable(<WorkersTable workers={[makeWorker()]} />);
 		expect(screen.queryByText('Draining')).toBeNull();
+	});
+
+	// Issue #1503: one mark per logged-out CLI, so the roster names which machine
+	// needs which login without opening it.
+	it('marks each CLI that needs a login on the machine, and nothing when none does', () => {
+		const observedAt = new Date(NOW.getTime() - 2 * 3_600_000).toISOString();
+		const { unmount } = renderTable(
+			<WorkersTable
+				workers={[
+					makeWorker({
+						loginRequiredClis: [
+							{ cli: 'claude', observedAt, lastObservedAt: observedAt, detail: null },
+							{ cli: 'codex', observedAt, lastObservedAt: observedAt, detail: null },
+						],
+					}),
+				]}
+			/>,
+		);
+
+		const marker = screen.getByText('Login required · claude');
+		expect(marker.getAttribute('title')).toContain('first 2h ago');
+		expect(screen.getByText('Login required · codex')).toBeDefined();
+		unmount();
+
+		renderTable(<WorkersTable workers={[makeWorker()]} />);
+		expect(screen.queryByText(/Login required/)).toBeNull();
 	});
 
 	it('marks a drained machine that is also offline, without conflating the two', () => {

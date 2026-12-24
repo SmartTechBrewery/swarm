@@ -22,6 +22,7 @@ function makeWorker(overrides: Partial<WorkerRow> = {}): WorkerRow {
 		// No live CLI cool-down (issue #988) — the marked exception is a machine whose
 		// own CLI reported a spent usage allowance.
 		rateLimits: [],
+		loginRequiredClis: [],
 		// Never asked to update (issue #978) — the `Updating` mark's absent case.
 		update: null,
 		currentRun: null,

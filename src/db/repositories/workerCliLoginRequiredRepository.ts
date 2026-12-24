@@ -1,7 +1,8 @@
-import { and, eq, gt, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
 
 import type { AgentCli } from '../../harness/agent-cli.js';
 import { getDb } from '../client.js';
+import { dispatches } from '../schema/dispatches.js';
 import { workerCliLoginRequired } from '../schema/workerCliLoginRequired.js';
 
 /**
@@ -15,6 +16,26 @@ import { workerCliLoginRequired } from '../schema/workerCliLoginRequired.js';
  * of routing elsewhere, and the cost of one that did not to one wasted run per hour.
  */
 export const CLI_LOGIN_RECHECK_MS = 60 * 60 * 1000;
+
+/**
+ * One **live** logged-out CLI as an operator surface reads it (issue #1503): which
+ * CLI, when the outage started, when it was last seen again, and the headline of
+ * the run that last recorded it. The read-model sibling of the gate's
+ * `workerId → Set<cli>` map, exactly as `WorkerCliRateLimit` is for cool-downs.
+ *
+ * `projectId` is the project of the dispatch whose run recorded it, or `null` when
+ * that dispatch was never recorded or is gone. It exists so a scoped reader can
+ * withhold `detail` — a run headline naming that project's phase and task or pull
+ * request — from a viewer outside the project; it is not wire data.
+ */
+export interface WorkerCliLoggedOut {
+	workerId: string;
+	cli: AgentCli;
+	observedAt: Date;
+	lastObservedAt: Date;
+	detail: string | null;
+	projectId: string | null;
+}
 
 /**
  * Record that one `(worker, CLI)` pair is logged out (issue #1500).
@@ -95,6 +116,57 @@ export async function listActiveWorkerCliLoggedOut(
 		const clis = byWorker.get(row.workerId) ?? new Set<AgentCli>();
 		clis.add(row.cli as AgentCli);
 		byWorker.set(row.workerId, clis);
+	}
+	return byWorker;
+}
+
+/**
+ * The same **live** logged-out CLIs as {@link listActiveWorkerCliLoggedOut}, as
+ * whole rows grouped by worker (issue #1503) — the Workers screen's read, copied
+ * from `listActiveCliRateLimitsForWorkers` for the same reasons: the roster asks
+ * for a whole fleet at once, so one batched query rather than an N+1 on a screen
+ * that polls, and rows ordered by CLI so a rendered list is stable between polls.
+ *
+ * The same backstop filter applies — a lapsed row is not returned — and an empty
+ * `workerIds` answers an empty map without touching the database. Each record
+ * carries its recording dispatch's `projectId` (left-joined, so a missing or
+ * never-recorded dispatch reads as `null` rather than dropping the row).
+ */
+export async function listActiveCliLoggedOutForWorkers(
+	workerIds: string[],
+	asOf: Date = new Date(),
+): Promise<Map<string, WorkerCliLoggedOut[]>> {
+	const byWorker = new Map<string, WorkerCliLoggedOut[]>();
+	if (workerIds.length === 0) return byWorker;
+	const rows = await getDb()
+		.select({
+			workerId: workerCliLoginRequired.workerId,
+			cli: workerCliLoginRequired.cli,
+			observedAt: workerCliLoginRequired.observedAt,
+			lastObservedAt: workerCliLoginRequired.lastObservedAt,
+			detail: workerCliLoginRequired.detail,
+			projectId: dispatches.projectId,
+		})
+		.from(workerCliLoginRequired)
+		.leftJoin(dispatches, eq(dispatches.id, workerCliLoginRequired.dispatchId))
+		.where(
+			and(
+				inArray(workerCliLoginRequired.workerId, workerIds),
+				gt(workerCliLoginRequired.recheckAt, asOf),
+			),
+		)
+		.orderBy(asc(workerCliLoginRequired.cli));
+	for (const row of rows) {
+		const records = byWorker.get(row.workerId) ?? [];
+		records.push({
+			workerId: row.workerId,
+			cli: row.cli as AgentCli,
+			observedAt: row.observedAt,
+			lastObservedAt: row.lastObservedAt,
+			detail: row.detail,
+			projectId: row.projectId ?? null,
+		});
+		byWorker.set(row.workerId, records);
 	}
 	return byWorker;
 }

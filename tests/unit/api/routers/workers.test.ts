@@ -400,6 +400,7 @@ describe('workers.list (installation roster, issue #133)', () => {
 				displayName: 'ada-laptop',
 				lastSeenAt: null,
 				rateLimits: [],
+				loginRequiredClis: [],
 				build: { commit: 'b'.repeat(40), dirty: true },
 				buildIsCurrent: false,
 			},
@@ -422,8 +423,9 @@ describe('workers.list (installation roster, issue #133)', () => {
 				displayName: 'a',
 				lastSeenAt: new Date('2026-07-01T12:00:00.000Z'),
 				rateLimits: [],
+				loginRequiredClis: [],
 			},
-			{ workerId: 'w2', displayName: 'b', lastSeenAt: null, rateLimits: [] },
+			{ workerId: 'w2', displayName: 'b', lastSeenAt: null, rateLimits: [], loginRequiredClis: [] },
 		]);
 
 		const rows = await admin.list();
@@ -451,6 +453,7 @@ function rosterRow(
 		// Cooling on nothing (issue #988) — the roster carries the list so `swarm
 		// workers list` can mark a machine, and the router serializes it per row.
 		rateLimits: [],
+		loginRequiredClis: [],
 		owner: ownerUserId
 			? {
 					userId: ownerUserId,
@@ -636,7 +639,12 @@ describe('workers.list scoped to one project (issue #574)', () => {
 	it('still serves a non-admin contributor the roster of a project they are enrolled in', async () => {
 		getMembership.mockResolvedValue(membershipFor('contributor'));
 		listDashboardWorkers.mockResolvedValue([
-			{ workerId: WORKER_ID, lastSeenAt: new Date('2026-07-01T12:00:00.000Z'), rateLimits: [] },
+			{
+				workerId: WORKER_ID,
+				lastSeenAt: new Date('2026-07-01T12:00:00.000Z'),
+				rateLimits: [],
+				loginRequiredClis: [],
+			},
 		]);
 
 		const rows = await owner.list({ projectId: 'p1' });
@@ -647,6 +655,7 @@ describe('workers.list scoped to one project (issue #574)', () => {
 				lastSeenAt: '2026-07-01T12:00:00.000Z',
 				drainingSince: null,
 				rateLimits: [],
+				loginRequiredClis: [],
 				update: null,
 			},
 		]);
@@ -757,6 +766,7 @@ describe('workers.getById (worker detail, issue #477)', () => {
 			// default here is a machine nobody has asked.
 			// Cooling on nothing (issue #988), the default a machine is in.
 			rateLimits: [],
+			loginRequiredClis: [],
 			enrollments: [{ enrollmentId: ENROLLMENT_ID, projectId: 'p1', status: 'active' }],
 			...overrides,
 		};
@@ -791,6 +801,43 @@ describe('workers.getById (worker detail, issue #477)', () => {
 		expect(detail.build).toEqual({ commit: 'b'.repeat(40), dirty: false });
 		expect(detail.buildIsCurrent).toBe(false);
 		expect(detail.controlPlaneBuild).toEqual({ commit: 'a'.repeat(40), dirty: false });
+	});
+
+	// Issue #1503 — the machine's live logged-out CLIs reach the wire with ISO
+	// instants and no per-record `workerId` or `projectId`, and as `[]` when there
+	// are none.
+	it('serializes the machine’s logged-out CLIs, and an empty list when there are none', async () => {
+		listAccessibleProjectIds.mockResolvedValue(['p1']);
+		getMembership.mockResolvedValue(membershipFor('contributor'));
+		getDashboardWorkerDetail.mockResolvedValueOnce(
+			detailView({
+				loginRequiredClis: [
+					{
+						workerId: WORKER_ID,
+						cli: 'claude',
+						observedAt: new Date('2026-07-01T11:00:00.000Z'),
+						lastObservedAt: new Date('2026-07-01T11:30:00.000Z'),
+						detail: 'exited with code 1 (authentication failed)',
+						// Read-model only (review of #1506): never on the wire.
+						projectId: 'p1',
+					},
+				],
+			}),
+		);
+
+		const detail = await owner.getById({ workerId: WORKER_ID });
+
+		expect(detail.loginRequiredClis).toEqual([
+			{
+				cli: 'claude',
+				observedAt: '2026-07-01T11:00:00.000Z',
+				lastObservedAt: '2026-07-01T11:30:00.000Z',
+				detail: 'exited with code 1 (authentication failed)',
+			},
+		]);
+
+		getDashboardWorkerDetail.mockResolvedValueOnce(detailView());
+		expect((await owner.getById({ workerId: WORKER_ID })).loginRequiredClis).toEqual([]);
 	});
 
 	it('is NOT_FOUND for a worker the viewer may not see, exactly like a missing one', async () => {
