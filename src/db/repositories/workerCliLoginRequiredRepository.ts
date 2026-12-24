@@ -1,4 +1,4 @@
-import { and, gt, inArray, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, lt, sql } from 'drizzle-orm';
 
 import type { AgentCli } from '../../harness/agent-cli.js';
 import { getDb } from '../client.js';
@@ -7,8 +7,11 @@ import { workerCliLoginRequired } from '../schema/workerCliLoginRequired.js';
 /**
  * How long one observed logged-out CLI keeps its `(worker, CLI)` pair out of
  * routing before a real run may re-test the login (issue #1500) — the coded
- * backstop that stands in for a worker-side login check until one releases the
- * record. An hour bounds the cost of a login that came back unnoticed to one hour
+ * backstop. Since issue #1501 the worker's own login check
+ * ({@link releaseWorkerCliLoggedOut}) is the primary release, within minutes of the
+ * operator logging back in; the backstop covers a CLI that cannot be checked (no
+ * verified status command, an older binary, a daemon on a build without the
+ * reporter). An hour bounds the cost of a login that came back unnoticed to one hour
  * of routing elsewhere, and the cost of one that did not to one wasted run per hour.
  */
 export const CLI_LOGIN_RECHECK_MS = 60 * 60 * 1000;
@@ -94,4 +97,33 @@ export async function listActiveWorkerCliLoggedOut(
 		byWorker.set(row.workerId, clis);
 	}
 	return byWorker;
+}
+
+/**
+ * Release one `(worker, CLI)` logged-out record because the worker's own login
+ * check found the CLI logged in (issue #1501). Returns whether a row was deleted.
+ *
+ * Conditional on `last_observed_at < checkedAt`, where `checkedAt` is when the
+ * check **started**: a check that began before a fresh `auth` failure was observed
+ * cannot erase it, and the next check — which starts after it — decides instead.
+ * Keyed on the authenticated worker, so no worker can release another's record.
+ * Whether the row is live or past its backstop does not matter: either way the CLI
+ * is logged in now.
+ */
+export async function releaseWorkerCliLoggedOut(input: {
+	workerId: string;
+	cli: AgentCli;
+	checkedAt: Date;
+}): Promise<boolean> {
+	const deleted = await getDb()
+		.delete(workerCliLoginRequired)
+		.where(
+			and(
+				eq(workerCliLoginRequired.workerId, input.workerId),
+				eq(workerCliLoginRequired.cli, input.cli),
+				lt(workerCliLoginRequired.lastObservedAt, input.checkedAt),
+			),
+		)
+		.returning({ cli: workerCliLoginRequired.cli });
+	return deleted.length > 0;
 }

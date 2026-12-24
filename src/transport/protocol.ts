@@ -1735,6 +1735,43 @@ export const ReportCliQuotaDeliveryResponseSchema = z.object({
 export type ReportCliQuotaDeliveryResponse = z.infer<typeof ReportCliQuotaDeliveryResponseSchema>;
 
 /**
+ * Worker **CLI login-check report** frame (issue #1501, phase 2 of #1500) — what
+ * each agent CLI on the daemon's own host answered when asked whether it is logged
+ * in (`../harness/cli-login-check.ts`), POSTed to `POST /worker/delivery/cli-login`
+ * by `./cli-login-reporting.ts`.
+ *
+ * A `loggedIn: true` result releases that worker's `worker_cli_login_required`
+ * record for the CLI, provided `checkedAt` — the instant the check **started** — is
+ * later than the record's last observation, so a check that began before a fresh
+ * `auth` failure cannot erase it. `loggedIn: false` is carried for the log and
+ * changes nothing; a CLI the daemon could not check is simply absent.
+ *
+ * Like the quota frame it names **no worker** — identity comes from the credential
+ * — and for that frame's reason it is an HTTP frame rather than a member of
+ * {@link WorkerStreamMessageSchema}: an older router answers an unserved route with
+ * a 404 the daemon survives, where an unparseable stream frame closes the socket.
+ * `TRANSPORT_PROTOCOL_VERSION` is therefore deliberately **not** bumped.
+ */
+export const CliLoginCheckResultSchema = z.object({
+	cli: AgentCliSchema,
+	loggedIn: z.boolean(),
+	checkedAt: z.string().datetime(),
+});
+export type CliLoginCheckResult = z.infer<typeof CliLoginCheckResultSchema>;
+
+export const ReportCliLoginDeliveryRequestSchema = z.object({
+	results: z.array(CliLoginCheckResultSchema),
+	protocolVersion: z.number().int(),
+});
+export type ReportCliLoginDeliveryRequest = z.infer<typeof ReportCliLoginDeliveryRequestSchema>;
+
+/** `POST /worker/delivery/cli-login` success body — which CLIs' records were released. */
+export const ReportCliLoginDeliveryResponseSchema = z.object({
+	released: z.array(AgentCliSchema),
+});
+export type ReportCliLoginDeliveryResponse = z.infer<typeof ReportCliLoginDeliveryResponseSchema>;
+
+/**
  * Worker **self-update report** frame (issue #933) — what became of the
  * {@link WorkerUpdateSchema} the control plane pushed, written back onto the
  * `workers` row so an operator can read the answer where they made the request.

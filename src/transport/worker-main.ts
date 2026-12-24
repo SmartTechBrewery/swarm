@@ -111,6 +111,11 @@ import { createHandshakePromotion, returnAfterFatalHandshake } from './build-ver
 import { createCheckoutDiscardHandler } from './checkout-discard.js';
 import { discoverAvailableClis, parseDeclaredClisOverride } from './cli-discovery.js';
 import {
+	startWorkerCliLoginReporting,
+	WORKER_CLI_LOGIN_CHECK_INTERVAL_MS,
+	type WorkerCliLoginReportingHandle,
+} from './cli-login-reporting.js';
+import {
 	startWorkerQuotaReporting,
 	WORKER_QUOTA_REPORT_INTERVAL_MS,
 	type WorkerQuotaReportingHandle,
@@ -148,9 +153,17 @@ let hostStateRefreshTimer: ReturnType<typeof setInterval> | undefined;
  */
 let quotaReporting: WorkerQuotaReportingHandle | undefined;
 
+/**
+ * The CLI login-check reporter (issue #1501), started and stopped beside the quota
+ * reporter on every path, so one call drops both.
+ */
+let cliLoginReporting: WorkerCliLoginReportingHandle | undefined;
+
 function stopQuotaReporting(): void {
 	quotaReporting?.stop();
 	quotaReporting = undefined;
+	cliLoginReporting?.stop();
+	cliLoginReporting = undefined;
 }
 
 function releaseHostLocalState(): void {
@@ -515,11 +528,19 @@ async function main(): Promise<void> {
 	// same credential authenticates both, and best-effort either way — nothing here
 	// gates the session.
 	quotaReporting = startWorkerQuotaReporting({ controlPlaneUrl, workerCredential: credential });
+	// Each declared CLI's login, so a CLI a real run found logged out returns to
+	// rotation within minutes of the operator logging it back in (issue #1501).
+	cliLoginReporting = startWorkerCliLoginReporting({
+		controlPlaneUrl,
+		workerCredential: credential,
+		clis: capabilities,
+	});
 
 	logger.info('worker transport client starting', {
 		controlPlaneUrl,
 		hostname: host,
 		quotaReportIntervalMs: WORKER_QUOTA_REPORT_INTERVAL_MS,
+		cliLoginCheckIntervalMs: WORKER_CLI_LOGIN_CHECK_INTERVAL_MS,
 		capabilities,
 		supportedPhases,
 		repoRoots,
