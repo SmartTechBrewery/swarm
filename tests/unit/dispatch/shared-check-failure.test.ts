@@ -12,7 +12,9 @@ import type {
 import {
 	composeRepairBrief,
 	type DiagnosedHead,
+	describeRepairAttempt,
 	MAX_SHARED_CHECK_PROBES,
+	MAX_SHARED_CHECK_REPAIR_ATTEMPTS,
 	type NoteAdjudicatedCheckFailuresInput,
 	noteAdjudicatedCheckFailures,
 	REPAIR_BRIEF_TESTS_MAX,
@@ -29,6 +31,7 @@ import {
 	type SharedCheckResumeDeps,
 	sharedCheckCandidates,
 	sharedCheckRepairMarker,
+	summarizeNoRepairCause,
 	summarizeSharedDiagnoses,
 	summarizeSharedRunners,
 } from '@/dispatch/shared-check-failure.js';
@@ -183,6 +186,13 @@ describe('noteAdjudicatedCheckFailures', () => {
 			recordEpisodeRepair: vi.fn(async () => {}),
 			repairBoard: vi.fn(() => ({ findWorkItemByDescriptionMarker, createWorkItem })),
 			enqueueRepairImplementation: vi.fn(async () => {}),
+			getApprovedHeadSlot: vi.fn(async () => ({
+				checksRerunAt: null,
+				checksRerunAttempts: 1,
+				operatorNotifiedAt: null,
+				adjudicatedFailure: null,
+				failureChangeRoutedAt: null,
+			})),
 		} as unknown as typeof deps;
 		findWorkItemByDescriptionMarker.mockReset();
 		findWorkItemByDescriptionMarker.mockResolvedValue(undefined);
@@ -294,7 +304,9 @@ describe('noteAdjudicatedCheckFailures', () => {
 			`Shared check failure: check Verify fails on 2 approved pull requests in ${PROJECT.repo} ` +
 				"at once: #10 (h10), #11 (h11). SWARM's CI agent judged it unrelated to each of them, " +
 				'so SWARM reported it once here and stopped re-running it and notifying on those pull ' +
-				'requests. Fix or de-flake the check on the base branch, or re-run a pull ' +
+				"requests. SWARM's CI agent named no cause, so SWARM files no code repair. What SWARM " +
+				"tried: 2 check re-runs across the affected pull requests, and its CI agent's diagnosis " +
+				'on 0 of 2 pull requests. Fix or de-flake the check on the base branch, or re-run a pull ' +
 				"request's checks by hand — SWARM merges an approved head once its checks pass.",
 		);
 	});
@@ -445,20 +457,46 @@ describe('noteAdjudicatedCheckFailures', () => {
 				PROJECT,
 				'card-repair',
 				'episode-1',
+				1,
 			);
+			// A repair is warranted, so the report carries no no-repair sentence.
+			expect((deps.createFailedRun.mock.calls[0][0] as { error: string }).error).not.toContain(
+				'files no code repair',
+			);
+			expect(deps.getApprovedHeadSlot).not.toHaveBeenCalled();
 		});
 
 		it.each([
-			['no head has a diagnosis', []],
-			['the CI environment is blamed', ['base-branch', 'environment']],
-			['only flaky or pull-request causes are stated', ['flaky', 'pull-request']],
-		] as const)('files no repair when %s', async (_name, causes) => {
+			['no head has a diagnosis', [], "SWARM's CI agent named no cause"],
+			[
+				'the CI environment is blamed',
+				['base-branch', 'environment'],
+				"The cause is outside the code: SWARM's CI agent attributed it to the CI environment " +
+					'(a runner, the network or credentials), so SWARM files no code repair.',
+			],
+			[
+				'only flaky or pull-request causes are stated',
+				['flaky', 'pull-request'],
+				"SWARM's CI agent did not attribute it to the base branch",
+			],
+		] as const)('files no repair when %s, and says why in the report (issue #1490)', async (_name, causes, why) => {
 			deps.findCiDiagnosisForHead.mockImplementation(async (_p, _r, prNumber, headSha) => {
 				const cause = causes[Number(prNumber) - 10];
 				return cause ? diagnosis({ headSha, cause }) : undefined;
 			});
 			await noteAdjudicatedCheckFailures(input(), deps);
 			expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
+			const { error } = deps.createFailedRun.mock.calls[0][0] as { error: string };
+			expect(error).toContain(why);
+			expect(error).toContain(
+				'What SWARM tried: 2 check re-runs across the affected pull requests',
+			);
+			expect(deps.getApprovedHeadSlot).toHaveBeenCalledWith({
+				projectId: PROJECT.id,
+				repository: PROJECT.repo,
+				prNumber: '11',
+				headSha: 'h11',
+			});
 			expect(deps.claimEpisodeRepair).not.toHaveBeenCalled();
 			expect(createWorkItem).not.toHaveBeenCalled();
 			expect(deps.enqueueRepairImplementation).not.toHaveBeenCalled();
@@ -572,6 +610,37 @@ describe('repairWarranted', () => {
 	});
 });
 
+describe('summarizeNoRepairCause (issue #1490)', () => {
+	const affected = [
+		{ prNumber: '10', headSha: 'h10' },
+		{ prNumber: '11', headSha: 'h11' },
+	];
+
+	it('counts only the re-runs it could read, and the heads with a diagnosis', () => {
+		const text = summarizeNoRepairCause(
+			[{ head: affected[0], diagnosis: diagnosis({ cause: 'environment' }) }],
+			affected,
+			new Map([['10', 1]]),
+		);
+		expect(text).toBe(
+			"The cause is outside the code: SWARM's CI agent attributed it to the CI environment " +
+				'(a runner, the network or credentials), so SWARM files no code repair. What SWARM ' +
+				"tried: 1 check re-run across the affected pull requests, and its CI agent's diagnosis " +
+				'on 1 of 2 pull requests.',
+		);
+	});
+
+	it('says so when no re-run could be counted, and when no cause was named', () => {
+		const text = summarizeNoRepairCause(
+			[{ head: affected[0], diagnosis: diagnosis({ cause: null }) }],
+			affected,
+			new Map(),
+		);
+		expect(text).toContain("SWARM's CI agent named no cause");
+		expect(text).toContain('What SWARM tried: no check re-run it could count');
+	});
+});
+
 describe('composeRepairBrief', () => {
 	const affected = [
 		{ prNumber: '10', headSha: 'h10' },
@@ -629,6 +698,50 @@ describe('composeRepairBrief', () => {
 			episodeId: 'e',
 		}).description;
 		expect(none).toContain('None named');
+	});
+	it('titles a retry with its attempt and names each previous attempt (issue #1490)', () => {
+		const failed = {
+			attempt: 1,
+			workItemId: 'card-900',
+			taskId: '900',
+			prNumber: '901',
+			outcome: 'pull-request-closed' as const,
+			endedAt: NOW.toISOString(),
+		};
+		const { title, description } = composeRepairBrief({
+			repository: 'acme/app',
+			baseBranch: 'main',
+			baseHeadSha: 'base-2',
+			check: 'Verify',
+			affected,
+			diagnosed: [],
+			episodeId: 'episode-1',
+			attempt: 2,
+			previousAttempts: [failed],
+		});
+		expect(title).toBe('Repair check Verify failing on the base branch (attempt 2)');
+		expect(description).toContain(
+			`**Previous attempts** (this is attempt 2 of at most ${MAX_SHARED_CHECK_REPAIR_ATTEMPTS}`,
+		);
+		expect(description).toContain(
+			'- attempt 1 (task 900, PR #901): its pull request was closed without merging',
+		);
+		expect(description).toContain(sharedCheckRepairMarker('episode-1', 2));
+		expect(description).not.toContain(sharedCheckRepairMarker('episode-1'));
+		expect(sharedCheckRepairMarker('episode-1', 2)).not.toBe(sharedCheckRepairMarker('episode-1'));
+	});
+
+	it('names an attempt that delivered no pull request', () => {
+		expect(
+			describeRepairAttempt({
+				attempt: 2,
+				workItemId: 'c',
+				taskId: '902',
+				prNumber: null,
+				outcome: 'implementation-failed',
+				endedAt: NOW.toISOString(),
+			}),
+		).toBe('attempt 2 (task 902, no pull request): its Implementation failed');
 	});
 });
 
