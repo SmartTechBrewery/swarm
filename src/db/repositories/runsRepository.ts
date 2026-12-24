@@ -55,6 +55,7 @@ import {
 	diagnoseFailure,
 	type FailureDiagnosis,
 	OPERATOR_HANDOFF_DIAGNOSIS_KINDS,
+	type OperatorHandoffDiagnosisKind,
 } from '../../worker/failure-diagnosis.js';
 import { getDb } from '../client.js';
 import { dispatches } from '../schema/dispatches.js';
@@ -1855,6 +1856,40 @@ export async function findCiDiagnosisForHead(
 		.orderBy(desc(runs.completedAt), desc(runs.startedAt))
 		.limit(1);
 	return rows[0]?.ciDiagnosis ?? undefined;
+}
+
+/**
+ * The diagnosis kind of the newest `failed` run of this pull request that SWARM
+ * wrote to hand it to a person with one of `kinds` (issue #1490) — read by the
+ * shared-check repair follow-up to tell a repair pull request SWARM gave up on
+ * (the Respond-to-CI fix cap, an approved head whose checks stayed red) from one
+ * still in flight. `undefined` when there is none. Keyed like
+ * {@link findCiDiagnosisForHead}.
+ */
+export async function findOperatorHandoffKindForPullRequest(
+	projectId: string,
+	repository: string,
+	prNumber: string,
+	kinds: readonly OperatorHandoffDiagnosisKind[],
+): Promise<OperatorHandoffDiagnosisKind | undefined> {
+	if (kinds.length === 0) return undefined;
+	const kind = sql<OperatorHandoffDiagnosisKind>`${runs.failureDiagnosis}->>'kind'`;
+	const rows = await getDb()
+		.select({ kind })
+		.from(runs)
+		.where(
+			and(
+				eq(runs.kind, PIPELINE_RUN_KIND),
+				eq(runs.projectId, projectId),
+				eq(runs.repository, repository),
+				eq(runs.prNumber, prNumber),
+				eq(runs.status, 'failed'),
+				inArray(kind, [...kinds]),
+			),
+		)
+		.orderBy(desc(runs.startedAt))
+		.limit(1);
+	return rows[0]?.kind ?? undefined;
 }
 
 /**

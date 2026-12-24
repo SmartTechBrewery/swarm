@@ -30,6 +30,10 @@ const resumeSharedCheckFailures = vi.fn(async (_input: unknown) => {});
 vi.mock('@/dispatch/shared-check-failure.js', () => ({
 	resumeSharedCheckFailures: (input: unknown) => resumeSharedCheckFailures(input),
 }));
+const followUpSharedCheckRepairs = vi.fn(async (_input: unknown) => {});
+vi.mock('@/dispatch/shared-check-repair-attempts.js', () => ({
+	followUpSharedCheckRepairs: (input: unknown) => followUpSharedCheckRepairs(input),
+}));
 const resumeMergeAutomationAfterBaseAdvance = vi.fn(async (_head: unknown) => 'resumed');
 vi.mock('@/worker/merge-automation.js', () => ({
 	resumeMergeAutomationAfterBaseAdvance: (head: unknown) =>
@@ -102,6 +106,7 @@ beforeEach(() => {
 	deliveryProvider.mockClear();
 	postComment.mockClear().mockResolvedValue(1);
 	resumeSharedCheckFailures.mockReset().mockResolvedValue(undefined);
+	followUpSharedCheckRepairs.mockReset().mockResolvedValue(undefined);
 	resumeMergeAutomationAfterBaseAdvance.mockClear();
 });
 
@@ -419,6 +424,34 @@ describe('sweepBaseBranchHealth', () => {
 
 			expect(loggerWarn).toHaveBeenCalledWith(
 				'base branch health: the shared check failure resume failed — continuing',
+				expect.objectContaining({ error: expect.stringContaining('db down') }),
+			);
+			expect(postComment).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	describe('shared check repair follow-up (issue #1490)', () => {
+		it('follows up the repairs after the resume, with the base head it read', async () => {
+			await sweepBaseBranchHealth();
+
+			expect(followUpSharedCheckRepairs).toHaveBeenCalledWith({
+				project: expect.objectContaining({ repo: PROJECT.repo }),
+				scm: SCM,
+				baseHeadSha: 'base-head-sha',
+			});
+			expect(resumeSharedCheckFailures.mock.invocationCallOrder[0]).toBeLessThan(
+				followUpSharedCheckRepairs.mock.invocationCallOrder[0] ?? 0,
+			);
+		});
+
+		it('still reports a red base when the follow-up fails', async () => {
+			getAggregateCheckStatus.mockResolvedValue(RED);
+			followUpSharedCheckRepairs.mockRejectedValue(new Error('db down'));
+
+			await expect(sweepBaseBranchHealth()).resolves.toBeUndefined();
+
+			expect(loggerWarn).toHaveBeenCalledWith(
+				'base branch health: the shared check repair follow-up failed — continuing',
 				expect.objectContaining({ error: expect.stringContaining('db down') }),
 			);
 			expect(postComment).toHaveBeenCalledTimes(1);

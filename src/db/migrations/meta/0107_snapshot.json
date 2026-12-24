@@ -1,5 +1,5 @@
 {
-  "id": "30f458dc-987b-4cd9-956a-294953c2c2f4",
+  "id": "2038d3fe-45f6-4ce5-8263-7c25871bd233",
   "prevId": "12336173-0564-42c4-b25a-db7946b9f3dd",
   "version": "7",
   "dialect": "postgresql",
@@ -4569,34 +4569,29 @@
           "primaryKey": false,
           "notNull": false
         },
-        "rerun_count": {
-          "name": "rerun_count",
+        "repair_attempts": {
+          "name": "repair_attempts",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
         },
-        "last_rerun_at": {
-          "name": "last_rerun_at",
+        "repair_history": {
+          "name": "repair_history",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "repair_merged_at": {
+          "name": "repair_merged_at",
           "type": "timestamp",
           "primaryKey": false,
           "notNull": false
         },
-        "rerun_head_sha": {
-          "name": "rerun_head_sha",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rerun_pr_number": {
-          "name": "rerun_pr_number",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_rerun_result": {
-          "name": "last_rerun_result",
-          "type": "text",
+        "repair_exhausted_reported_at": {
+          "name": "repair_exhausted_reported_at",
+          "type": "timestamp",
           "primaryKey": false,
           "notNull": false
         }

@@ -1817,9 +1817,11 @@ attempt for a run when all of these hold:
 - the run is not a deliberate hand-off SWARM wrote to a person — *Approved head
   needs the operator* (an approved pull request whose checks stayed red after its
   re-runs), *CI fix abandoned* (the Respond-to-CI attempt cap) or *One check is
-  failing on several pull requests* (a shared check failure, issue #1464). Each
+  failing on several pull requests* (a shared check failure, issue #1464) or
+  *SWARM could not repair a failing check* (its repairs ran out, issue #1490). Each
   of these records its own failure diagnosis (`approved-head-needs-operator`,
-  `ci-fix-attempts-exhausted`, `shared-check-failure`), and no leg of the sweep ever attempts it: it
+  `ci-fix-attempts-exhausted`, `shared-check-failure`, `shared-check-repair-exhausted`),
+  and no leg of the sweep ever attempts it: it
   already says what a person must do (issue #1462). A shared check failure is
   still never attempted by Resolve problem, but when SWARM's CI agent blamed the
   base branch SWARM repairs it itself with its own repair card (issue #1489). **Retry now** on an
@@ -1955,7 +1957,28 @@ a pull request when all of these hold:
   shared failure's pull requests: if its checks fail, it is handled like any other
   approved head. With `pipeline.requireAssignee` on, the card is created
   unassigned, so assign it to start it. Nothing further happens if filing the card
-  fails (it is logged); a failed repair is handled like any other failed ticket.
+  fails (it is logged).
+
+  A repair is **bounded** (issue #1490): SWARM files at most two repair cards per
+  shared failure — the first and one retry. The five-minute base-branch check
+  follows the active repair up and counts it as failed when its Implementation
+  fails for good (and no retry is queued), its pull request is closed without
+  merging, SWARM hands its pull request to you (the review cap, the Respond-to-CI
+  fix cap, or an approved head whose checks stayed red), or the shared failure is
+  still open two hours after SWARM first saw the repair merged. The retry is a new
+  card titled *… (attempt 2)* that lists each earlier attempt — its task, its pull
+  request and how it ended — so the next agent does not repeat it. When the last
+  attempt fails too, SWARM writes **one** failed run titled *SWARM could not repair
+  a failing check*, naming the check, the cause and every attempt with its card,
+  pull request and outcome, and files no further repair; the shared failure itself
+  stays open, its pull requests still held, until the base advances or it expires.
+
+  When SWARM's CI agent blamed **the CI environment** on any affected pull request,
+  or the base branch on none, SWARM files no repair, and the shared failure's report
+  says so plainly: the cause is outside the code (a runner, the network or
+  credentials), or the CI agent named no cause or did not blame the base branch —
+  together with what SWARM tried, the check re-runs it requested on the affected
+  pull requests and its CI agent's diagnoses.
 - the head is not an approval waiting for a person to merge it on a repository
   without `autoMerge`. Approved heads with `autoMerge` on, and heads not yet
   approved, both count.

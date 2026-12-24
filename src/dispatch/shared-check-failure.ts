@@ -48,6 +48,13 @@
  *   repair's own pull request is never absorbed into the episode it repairs: its
  *   failing checks are not recorded against the episode, and the policy stays per
  *   head for it.
+ * - **No repair (issue #1490).** When the diagnoses do not blame the base branch —
+ *   or blame the CI environment — the report says so plainly
+ *   ({@link summarizeNoRepairCause}): the cause is outside the code, or not the
+ *   base branch, and what SWARM tried (its re-runs and its CI agent's diagnoses).
+ *   Following up a repair that was started — retrying it at most
+ *   `MAX_SHARED_CHECK_REPAIR_ATTEMPTS` times and reporting once when they run out —
+ *   is `./shared-check-repair-attempts.ts`.
  *
  * - **Base advanced (issue #1471, phase 2).** The base-branch-health sweep
  *   (`./base-branch-health.ts`) hands every pass's base head to
@@ -97,6 +104,8 @@ import {
 	recordEpisodeRerunResult,
 	releaseEpisodeRerun,
 	resolveEpisode,
+	type SharedCheckRepairAttempt,
+	type SharedCheckRepairFailure,
 	type StandingSharedCheckFailureEpisode,
 	stampEpisodeBaseHead,
 } from '../db/repositories/sharedCheckFailuresRepository.js';
@@ -205,7 +214,10 @@ export interface SharedCheckFailureDeps {
 		project: ProjectConfig,
 		workItemId: string,
 		episodeId: string,
+		attempt: number,
 	) => Promise<void>;
+	/** The re-runs SWARM requested on an affected head, for the no-repair report (issue #1490). */
+	getApprovedHeadSlot: typeof getApprovedHeadSlot;
 }
 
 // Wrapped rather than referenced, so a suite that mocks either repository module
@@ -229,8 +241,9 @@ const defaultDeps: SharedCheckFailureDeps = {
 	claimEpisodeRepair: (episodeId) => claimEpisodeRepair(episodeId),
 	recordEpisodeRepair: (episodeId, repair) => recordEpisodeRepair(episodeId, repair),
 	repairBoard: (project) => requireProjectPMProvider(project),
-	enqueueRepairImplementation: (project, workItemId, episodeId) =>
-		enqueueRepairImplementation(project, workItemId, episodeId),
+	enqueueRepairImplementation: (project, workItemId, episodeId, attempt) =>
+		enqueueRepairImplementation(project, workItemId, episodeId, attempt),
+	getApprovedHeadSlot: (key) => getApprovedHeadSlot(key),
 };
 
 export interface NoteAdjudicatedCheckFailuresInput {
@@ -315,7 +328,10 @@ export async function noteAdjudicatedCheckFailures(
 		}
 		const affected = [current, ...confirmed];
 		const diagnosed = await readSharedDiagnoses(input, affected, deps);
-		await reportSharedCheckFailure(input, check, affected, diagnosed, deps);
+		const noRepair = repairWarranted(diagnosed.map(({ diagnosis }) => diagnosis))
+			? null
+			: summarizeNoRepairCause(diagnosed, affected, await readRerunCounts(input, affected, deps));
+		await reportSharedCheckFailure(input, check, affected, diagnosed, noRepair, deps);
 		await startSharedCheckRepair(input, episode.id, check, affected, diagnosed, deps);
 	}
 	return shared;
@@ -422,6 +438,7 @@ async function reportSharedCheckFailure(
 	check: string,
 	affected: readonly AffectedHead[],
 	diagnosed: readonly DiagnosedHead[],
+	noRepair: string | null,
 	deps: SharedCheckFailureDeps,
 ): Promise<void> {
 	const { project, prNumber } = input;
@@ -435,6 +452,7 @@ async function reportSharedCheckFailure(
 		pullRequests: affected.map((head) => ({ prNumber: head.prNumber, headSha: head.headSha })),
 		...(runners ? { runners } : {}),
 		...(diagnoses ? { diagnoses } : {}),
+		...(noRepair ? { noRepair } : {}),
 	});
 
 	const heads = affected.map((head) => `#${head.prNumber} (${head.headSha})`).join(', ');
@@ -458,7 +476,7 @@ async function reportSharedCheckFailure(
 				`requests in ${project.repo} at once: ${heads}. SWARM's CI agent judged it unrelated ` +
 				'to each of them, so SWARM reported it once here and stopped re-running it and ' +
 				`notifying on those pull requests.${runners ? ` ${runners}` : ''}` +
-				`${diagnoses ? ` ${diagnoses}` : ''} Fix or de-flake the ` +
+				`${diagnoses ? ` ${diagnoses}` : ''}${noRepair ? ` ${noRepair}` : ''} Fix or de-flake the ` +
 				"check on the base branch, or re-run a pull request's checks by hand — SWARM merges " +
 				'an approved head once its checks pass.',
 		});
@@ -474,12 +492,13 @@ async function reportSharedCheckFailure(
 /**
  * What SWARM's CI agent recorded on each affected head (issue #1488), in the
  * affected heads' order. A read that throws drops that head's diagnosis, on the
- * report's best-effort posture.
+ * report's best-effort posture. Also read again for a retried repair's brief
+ * (issue #1490, `./shared-check-repair-attempts.ts`).
  */
-async function readSharedDiagnoses(
-	input: NoteAdjudicatedCheckFailuresInput,
+export async function readSharedDiagnoses(
+	input: { project: ProjectConfig },
 	affected: readonly AffectedHead[],
-	deps: SharedCheckFailureDeps,
+	deps: Pick<SharedCheckFailureDeps, 'findCiDiagnosisForHead'>,
 ): Promise<DiagnosedHead[]> {
 	const { project } = input;
 	const perHead: DiagnosedHead[] = [];
@@ -562,6 +581,68 @@ export function summarizeSharedDiagnoses(perHead: readonly DiagnosedHead[]): str
 }
 
 /**
+ * How many check re-runs SWARM requested on each affected approved head
+ * (`checks_rerun_attempts`), for the no-repair report (issue #1490). A head whose
+ * read throws, or that has no approval slot, is left out — best-effort.
+ */
+async function readRerunCounts(
+	input: NoteAdjudicatedCheckFailuresInput,
+	affected: readonly AffectedHead[],
+	deps: SharedCheckFailureDeps,
+): Promise<Map<string, number>> {
+	const { project } = input;
+	const counts = new Map<string, number>();
+	for (const head of affected) {
+		try {
+			const slot = await deps.getApprovedHeadSlot({
+				projectId: project.id,
+				repository: project.repo,
+				prNumber: head.prNumber,
+				headSha: head.headSha,
+			});
+			if (slot) counts.set(head.prNumber, slot.checksRerunAttempts);
+		} catch (err) {
+			logger.warn('shared check failure: could not read the re-runs of an affected head', {
+				prNumber: head.prNumber,
+				headSha: head.headSha,
+				error: describeError(err),
+			});
+		}
+	}
+	return counts;
+}
+
+/**
+ * Why an episode gets no base-branch repair, and what SWARM tried instead
+ * (issue #1490), pure: an environment cause is said to be outside the code (a
+ * runner, the network or credentials); otherwise the CI agent named no cause, or
+ * did not blame the base branch. What was tried is the check re-runs SWARM
+ * requested on the affected heads (`reruns`, by pull request — a head missing from
+ * it is not counted) and the CI agent's diagnoses. The caller passes it only when
+ * {@link repairWarranted} does not hold. Exported for tests.
+ */
+export function summarizeNoRepairCause(
+	diagnosed: readonly DiagnosedHead[],
+	affected: readonly AffectedHead[],
+	reruns: ReadonlyMap<string, number>,
+): string {
+	const causes = new Set(diagnosed.map(({ diagnosis }) => diagnosis.cause));
+	const cause = causes.has('environment')
+		? "The cause is outside the code: SWARM's CI agent attributed it to the CI environment " +
+			'(a runner, the network or credentials), so SWARM files no code repair.'
+		: diagnosed.length === 0 || [...causes].every((c) => c === null)
+			? "SWARM's CI agent named no cause, so SWARM files no code repair."
+			: "SWARM's CI agent did not attribute it to the base branch, so SWARM files no code repair.";
+	const rerunTotal = [...reruns.values()].reduce((sum, n) => sum + n, 0);
+	const rerunPart =
+		reruns.size === 0
+			? 'no check re-run it could count'
+			: `${rerunTotal} check re-run${rerunTotal === 1 ? '' : 's'} across the affected pull requests`;
+	const diagnosisPart = `its CI agent's diagnosis on ${diagnosed.length} of ${affected.length} pull request${affected.length === 1 ? '' : 's'}`;
+	return `${cause} What SWARM tried: ${rerunPart}, and ${diagnosisPart}.`;
+}
+
+/**
  * Where each affected head's failed attempts of `check` ran, as one sentence per
  * head — and, when every attempt across them ran on one runner, that said plainly.
  * `null` when no attempt names a runner. A provider read that throws drops that
@@ -628,9 +709,34 @@ export function repairWarranted(diagnoses: readonly CiDiagnosis[]): boolean {
 	return causes.has('base-branch') && !causes.has('environment');
 }
 
-/** The hidden marker an episode's repair card carries, so a retry adopts rather than duplicates it. */
-export function sharedCheckRepairMarker(episodeId: string): string {
-	return swarmMarker('shared-check-repair', episodeId);
+/**
+ * The hidden marker an episode's repair card carries, so a retry adopts rather than
+ * duplicates it. One per attempt (issue #1490): the first keeps the bare episode id
+ * it was filed with in issue #1489, a later one appends `:<attempt>`.
+ */
+export function sharedCheckRepairMarker(episodeId: string, attempt = 1): string {
+	return swarmMarker('shared-check-repair', attempt === 1 ? episodeId : `${episodeId}:${attempt}`);
+}
+
+/** The most repair cards SWARM files for one episode — the first and one retry (issue #1490). */
+export const MAX_SHARED_CHECK_REPAIR_ATTEMPTS = 2;
+
+/** How each kind of failed repair attempt reads in a brief or report (issue #1490). */
+export const REPAIR_FAILURE_WORDING: Record<SharedCheckRepairFailure, string> = {
+	'implementation-failed': 'its Implementation failed',
+	'pull-request-closed': 'its pull request was closed without merging',
+	'review-cap': 'its pull request reached the review cap and was handed to the operator',
+	'ci-fix-cap':
+		'its pull request used every Respond-to-CI fix attempt and was handed to the operator',
+	'approved-head-handed-off':
+		'its pull request was approved but its checks stayed red, so it was handed to the operator',
+	'still-failing-after-merge': 'its pull request merged, but the check kept failing',
+};
+
+/** One failed repair attempt in a sentence fragment, pure: "attempt 1 (task 900, PR #901): …". */
+export function describeRepairAttempt(attempt: SharedCheckRepairAttempt): string {
+	const pr = attempt.prNumber ? `PR #${attempt.prNumber}` : 'no pull request';
+	return `attempt ${attempt.attempt} (task ${attempt.taskId}, ${pr}): ${REPAIR_FAILURE_WORDING[attempt.outcome]}`;
 }
 
 /** The most failing tests a repair card lists. */
@@ -650,6 +756,10 @@ export interface RepairBriefInput {
 	affected: readonly AffectedHead[];
 	diagnosed: readonly DiagnosedHead[];
 	episodeId: string;
+	/** Which attempt this card is, 1-based (issue #1490); the first when omitted. */
+	attempt?: number;
+	/** The attempts that failed before this one, oldest first (issue #1490). */
+	previousAttempts?: readonly SharedCheckRepairAttempt[];
 }
 
 /**
@@ -657,12 +767,16 @@ export interface RepairBriefInput {
  * failing tests the CI agent named (their union), each affected pull request with
  * its head and the CI agent's diagnosis, the base branch's current head, the hard
  * rule against weakening tests, and the marker that makes filing it idempotent.
+ * A retry (issue #1490) is titled with its attempt and names each previous attempt
+ * and how it ended, so the next agent does not repeat it.
  */
 export function composeRepairBrief(input: RepairBriefInput): {
 	title: string;
 	description: string;
 } {
 	const { repository, baseBranch, baseHeadSha, check, affected, diagnosed, episodeId } = input;
+	const attempt = input.attempt ?? 1;
+	const previous = input.previousAttempts ?? [];
 	const byPr = new Map(diagnosed.map(({ head, diagnosis }) => [head.prNumber, diagnosis]));
 	const tests = [...new Set(diagnosed.flatMap(({ diagnosis }) => diagnosis.failingTests))];
 	const testLines =
@@ -704,13 +818,22 @@ export function composeRepairBrief(input: RepairBriefInput): {
 		'**Affected pull requests:**',
 		...prLines,
 		'',
+		...(previous.length > 0
+			? [
+					`**Previous attempts** (this is attempt ${attempt} of at most ` +
+						`${MAX_SHARED_CHECK_REPAIR_ATTEMPTS}; do not repeat what did not work):`,
+					...previous.map((failed) => `- ${describeRepairAttempt(failed)}`),
+					'',
+				]
+			: []),
 		`**Hard rule:** ${REPAIR_NEVER_WEAKEN_RULE}`,
 		'',
 		'---',
 		SWARM_GENERATED_FOOTER,
-		sharedCheckRepairMarker(episodeId),
+		sharedCheckRepairMarker(episodeId, attempt),
 	].join('\n');
-	return { title: `Repair check ${check} failing on the base branch`, description };
+	const title = `Repair check ${check} failing on the base branch`;
+	return { title: attempt === 1 ? title : `${title} (attempt ${attempt})`, description };
 }
 
 /**
@@ -759,7 +882,7 @@ async function startSharedCheckRepair(
 			return;
 		}
 		const baseHeadSha = await readBaseHead(input);
-		const { title, description } = composeRepairBrief({
+		const brief = composeRepairBrief({
 			repository: project.repo,
 			baseBranch: project.baseBranch,
 			baseHeadSha,
@@ -768,43 +891,75 @@ async function startSharedCheckRepair(
 			diagnosed,
 			episodeId,
 		});
-		const board = deps.repairBoard(project);
-		const marker = sharedCheckRepairMarker(episodeId);
-		const existing = await board.findWorkItemByDescriptionMarker(marker, project.repo);
-		const automationLabel = resolveAutomationLabel(project.pipeline);
-		const card =
-			existing ??
-			(await board.createWorkItem({
-				title,
-				description,
-				status: 'todo',
-				labels: automationLabel ? [automationLabel] : [],
-				repository: project.repo,
-			}));
-		const taskId = taskIdForRepository(card, project.repo);
-		if (!taskId) {
-			logger.error('shared check failure: the repair card names no task — not starting it', {
-				...context,
-				workItemId: card.id,
-				url: card.url,
-			});
-			return;
-		}
-		await deps.recordEpisodeRepair(episodeId, { workItemId: card.id, taskId });
-		await deps.enqueueRepairImplementation(project, card.id, episodeId);
-		logger.info('shared check failure: started a base-branch repair', {
-			...context,
-			workItemId: card.id,
-			taskId,
-			url: card.url,
-			adopted: existing !== undefined,
-		});
+		await fileSharedCheckRepairCard(project, { episodeId, check, attempt: 1, ...brief }, deps);
 	} catch (err) {
 		logger.error('shared check failure: could not start the base-branch repair', {
 			...context,
 			error: describeError(err),
 		});
 	}
+}
+
+/** What {@link fileSharedCheckRepairCard} files. */
+export interface RepairCardInput {
+	episodeId: string;
+	check: string;
+	/** 1-based; picks the card's marker and the Implementation's dedup key. */
+	attempt: number;
+	title: string;
+	description: string;
+}
+
+/**
+ * File one repair attempt's card and start it (issues #1489, #1490): look the
+ * attempt's marker up first and otherwise create the card in the episode's
+ * repository, in `todo`, with the automation label; record the card and its task
+ * on the episode; and enqueue its Implementation. Answers whether it started —
+ * `false`, logged, when the card names no task in the repository. Throws what the
+ * board, the database or the dispatch layer throws; the callers log it.
+ */
+export async function fileSharedCheckRepairCard(
+	project: ProjectConfig,
+	card: RepairCardInput,
+	deps: Pick<
+		SharedCheckFailureDeps,
+		'repairBoard' | 'recordEpisodeRepair' | 'enqueueRepairImplementation'
+	>,
+): Promise<boolean> {
+	const { episodeId, check, attempt, title, description } = card;
+	const context = { projectId: project.id, repository: project.repo, episodeId, check, attempt };
+	const board = deps.repairBoard(project);
+	const marker = sharedCheckRepairMarker(episodeId, attempt);
+	const existing = await board.findWorkItemByDescriptionMarker(marker, project.repo);
+	const automationLabel = resolveAutomationLabel(project.pipeline);
+	const item =
+		existing ??
+		(await board.createWorkItem({
+			title,
+			description,
+			status: 'todo',
+			labels: automationLabel ? [automationLabel] : [],
+			repository: project.repo,
+		}));
+	const taskId = taskIdForRepository(item, project.repo);
+	if (!taskId) {
+		logger.error('shared check failure: the repair card names no task — not starting it', {
+			...context,
+			workItemId: item.id,
+			url: item.url,
+		});
+		return false;
+	}
+	await deps.recordEpisodeRepair(episodeId, { workItemId: item.id, taskId });
+	await deps.enqueueRepairImplementation(project, item.id, episodeId, attempt);
+	logger.info('shared check failure: started a base-branch repair', {
+		...context,
+		workItemId: item.id,
+		taskId,
+		url: item.url,
+		adopted: existing !== undefined,
+	});
+	return true;
 }
 
 /** The base branch's current head for the repair brief; `null` when it cannot be read. */
@@ -826,13 +981,15 @@ async function readBaseHead(input: NoteAdjudicatedCheckFailuresInput): Promise<s
  * (`../worker/consumer.ts`) starts a phase after a SWARM-authored board move: a
  * synthetic state change shaped by the provider's own adapter, driven through the
  * same trigger-match → authoritative re-read → dispatch path a board webhook takes,
- * so a card in `todo` starts Implementation. Deduplicated per episode, so a repeat
- * enqueues nothing. Throws what the dispatch layer throws.
+ * so a card in `todo` starts Implementation. Deduplicated per episode and attempt
+ * (the first attempt keeps issue #1489's `shared-check-repair:<episodeId>`), so a
+ * repeat enqueues nothing. Throws what the dispatch layer throws.
  */
 export async function enqueueRepairImplementation(
 	project: ProjectConfig,
 	workItemId: string,
 	episodeId: string,
+	attempt = 1,
 ): Promise<void> {
 	const job: SwarmJob = {
 		type: 'pm',
@@ -844,7 +1001,10 @@ export async function enqueueRepairImplementation(
 	await createAndPublishDispatch({
 		projectId: project.id,
 		jobPayload: job,
-		dedupKey: `shared-check-repair:${episodeId}`,
+		dedupKey:
+			attempt === 1
+				? `shared-check-repair:${episodeId}`
+				: `shared-check-repair:${episodeId}:${attempt}`,
 		priority: priorityFor(job) ?? 0,
 		source: 'synthetic',
 	});
