@@ -1939,6 +1939,25 @@ a pull request when all of these hold:
   before. Only on repositories with `autoMerge`. A later red on that check is
   judged per pull request again.
 
+  While the base branch has **not** moved, SWARM re-runs the failing check itself
+  on one of those pull requests, about 1, 3 and 6 hours after it reported the
+  shared failure (issue #1491). It picks the newest one still open on the head it
+  saw failing and not already handed to you. If that re-run passes, SWARM re-runs
+  the same failing checks on every other affected pull request still open on the
+  head it saw failing (and not handed to you), so each one's own green result
+  carries it on to merge, and closes the shared failure. The pull request it
+  re-ran first is resumed as when the base advances. A time-dependent or
+  environmental failure therefore does not hold them for the full 24 hours. If
+  one of those re-runs could not be requested (the provider answered with an
+  error), the shared failure stays open and SWARM tries again five minutes later
+  — on that pull request only: one whose checks were already re-run is never
+  re-run a second time for the same shared failure. Where the provider cannot re-run checks at all, that pull request is resumed as
+  when the base advances instead. The failure sightings the passing re-run
+  disproved cannot open a new shared failure afterwards; only fresh ones can. If the re-run fails, the shared
+  failure stays open for the next one. After the third, it stays open until the
+  base moves or the 24 hours run out. A re-run SWARM could not request (the
+  provider answered with an error) is tried again five minutes later.
+
   When SWARM's CI agent blamed **the base branch** on at least one affected pull
   request and the CI environment on none, SWARM also **repairs it itself**
   (issue #1489): it files one card per shared failure, in the repository's

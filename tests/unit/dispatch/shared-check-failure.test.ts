@@ -15,7 +15,9 @@ import {
 	describeRepairAttempt,
 	MAX_SHARED_CHECK_PROBES,
 	MAX_SHARED_CHECK_REPAIR_ATTEMPTS,
+	MAX_SPACED_RERUNS,
 	type NoteAdjudicatedCheckFailuresInput,
+	nextSpacedRerunDue,
 	noteAdjudicatedCheckFailures,
 	REPAIR_BRIEF_TESTS_MAX,
 	REPAIR_NEVER_WEAKEN_RULE,
@@ -29,15 +31,23 @@ import {
 	SHARED_DIAGNOSIS_TESTS_MAX,
 	type SharedCheckFailureDeps,
 	type SharedCheckResumeDeps,
+	SPACED_RERUN_OFFSETS_MS,
 	sharedCheckCandidates,
 	sharedCheckRepairMarker,
+	spacedRerunStep,
 	summarizeNoRepairCause,
 	summarizeSharedDiagnoses,
 	summarizeSharedRunners,
 } from '@/dispatch/shared-check-failure.js';
+import { PullRequestOperatorUnavailableError } from '@/identity/pull-request-operator.js';
 import type { WorkItem } from '@/pm/types.js';
 import type { CiDiagnosis } from '@/scm/ci-diagnosis.js';
-import type { CheckAttemptRunner, PullRequestDetails } from '@/scm/types.js';
+import type {
+	AggregateCheckStatus,
+	CheckAttemptRunner,
+	PullRequestDetails,
+	RerunFailedChecksOutcome,
+} from '@/scm/types.js';
 import type { MergeResumeResult } from '@/worker/merge-automation.js';
 import { createMockProjectConfig, createMockWorkItem } from '../../helpers/factories.js';
 
@@ -175,6 +185,7 @@ describe('noteAdjudicatedCheckFailures', () => {
 				observation('10', 'h10'),
 				observation('11', 'h11'),
 			]),
+			findRerunPassedResolutions: vi.fn(async () => new Map<string, Date>()),
 			findStandingEpisodes: vi.fn(async () => []),
 			openEpisode: vi.fn(async () => ({ episode: EPISODE, created: true })),
 			claimEpisodeReport: vi.fn(async () => true),
@@ -402,6 +413,55 @@ describe('noteAdjudicatedCheckFailures', () => {
 		expect(getPullRequest).not.toHaveBeenCalled();
 		expect(deps.openEpisode).not.toHaveBeenCalled();
 		expect(deps.createFailedRun).not.toHaveBeenCalled();
+	});
+
+	describe('after a rerun-passed resolution (issue #1491)', () => {
+		it('a head red on a check whose episode was just resolved rerun-passed does not reopen an episode from sightings that predate the resolution', async () => {
+			// #11 was sighted 2 h ago; the episode it fed resolved rerun-passed 1 h ago.
+			deps.listRecentCheckFailureObservations.mockResolvedValue([
+				observation('10', 'h10'),
+				observation('11', 'h11', 2 * HOUR),
+			]);
+			deps.findRerunPassedResolutions.mockResolvedValue(
+				new Map([['Verify', new Date(NOW.getTime() - HOUR)]]),
+			);
+			const shared = await noteAdjudicatedCheckFailures(input(), deps);
+			expect(deps.findRerunPassedResolutions).toHaveBeenCalledWith(
+				PROJECT.id,
+				PROJECT.repo,
+				['Verify'],
+				new Date(NOW.getTime() - SHARED_CHECK_WINDOW_MS),
+			);
+			expect(shared.size).toBe(0);
+			expect(getPullRequest).not.toHaveBeenCalled();
+			expect(deps.openEpisode).not.toHaveBeenCalled();
+			expect(deps.createFailedRun).not.toHaveBeenCalled();
+		});
+
+		it('still opens an episode from sightings made after the resolution', async () => {
+			deps.listRecentCheckFailureObservations.mockResolvedValue([
+				observation('10', 'h10'),
+				observation('11', 'h11', 10 * 60 * 1000),
+			]);
+			deps.findRerunPassedResolutions.mockResolvedValue(
+				new Map([['Verify', new Date(NOW.getTime() - HOUR)]]),
+			);
+			const shared = await noteAdjudicatedCheckFailures(input(), deps);
+			expect(shared).toEqual(new Set(['Verify']));
+			expect(deps.openEpisode).toHaveBeenCalledTimes(1);
+		});
+
+		it('leaves the sightings of another check alone', async () => {
+			deps.listRecentCheckFailureObservations.mockResolvedValue([
+				observation('10', 'h10'),
+				observation('11', 'h11', 2 * HOUR),
+			]);
+			deps.findRerunPassedResolutions.mockResolvedValue(
+				new Map([['lint', new Date(NOW.getTime() - HOUR)]]),
+			);
+			const shared = await noteAdjudicatedCheckFailures(input(), deps);
+			expect(shared).toEqual(new Set(['Verify']));
+		});
 	});
 
 	describe('failure signature (issue #1492)', () => {
@@ -971,6 +1031,12 @@ describe('resumeSharedCheckFailures', () => {
 			reportedAt: OPENED_AT,
 			failureSignature: null,
 			baseHeadSha: 'base-1',
+			// Not yet due for a spaced re-run unless a test says so (issue #1491).
+			rerunCount: MAX_SPACED_RERUNS,
+			lastRerunAt: null,
+			rerunHeadSha: null,
+			rerunPrNumber: null,
+			lastRerunResult: null,
 			...overrides,
 		};
 	}
@@ -989,13 +1055,29 @@ describe('resumeSharedCheckFailures', () => {
 		resumedHeads.add(key);
 		return 'resumed';
 	});
+	const getAggregateCheckStatus = vi.fn(
+		async (_p: ProjectConfig, _ref: string, _persona?: string): Promise<AggregateCheckStatus> => ({
+			totalCount: 1,
+			checkRuns: [{ name: 'Verify', status: 'completed', conclusion: 'success' }],
+		}),
+	);
+	const rerunFailedChecks = vi.fn(
+		async (
+			_p: ProjectConfig,
+			_ref: string,
+			_persona?: string,
+		): Promise<RerunFailedChecksOutcome> => ({
+			status: 'requested',
+			checks: ['Verify'],
+		}),
+	);
 
 	function input(
 		overrides: Partial<ResumeSharedCheckFailuresInput> = {},
 	): ResumeSharedCheckFailuresInput {
 		return {
 			project: PROJECT,
-			scm: { getPullRequest },
+			scm: { getPullRequest, getAggregateCheckStatus, rerunFailedChecks },
 			baseHeadSha: 'base-2',
 			baseRed: false,
 			resumeMerge,
@@ -1008,9 +1090,13 @@ describe('resumeSharedCheckFailures', () => {
 		vi.setSystemTime(NOW);
 		logger.warn.mockClear();
 		getPullRequest.mockClear();
+		getAggregateCheckStatus.mockClear();
+		rerunFailedChecks.mockClear();
 		resumeMerge.mockClear();
 		resumedHeads.clear();
 		const resolved = new Set<string>();
+		// The real claim is a conditional append to `rerun_passed_heads`: one winner per head.
+		const rerunPassedHeads = new Set<string>();
 		deps = {
 			// A resolved episode no longer stands (`resolved_at IS NULL`).
 			listStandingEpisodesForRepository: vi.fn(async () =>
@@ -1032,6 +1118,26 @@ describe('resumeSharedCheckFailures', () => {
 				checksRerunAttempts: 0,
 				operatorNotifiedAt: null,
 			})),
+			claimEpisodeRerun: vi.fn(async () => true),
+			releaseEpisodeRerun: vi.fn(async () => undefined),
+			recordEpisodeRerunResult: vi.fn(async () => true),
+			claimEpisodeRerunPassedHead: vi.fn(
+				async (id: string, head: { prNumber: string; headSha: string }) => {
+					const key = `${id}:${head.prNumber}:${head.headSha}`;
+					if (rerunPassedHeads.has(key)) return false;
+					rerunPassedHeads.add(key);
+					return true;
+				},
+			),
+			releaseEpisodeRerunPassedHead: vi.fn(
+				async (id: string, head: { prNumber: string; headSha: string }) => {
+					rerunPassedHeads.delete(`${id}:${head.prNumber}:${head.headSha}`);
+				},
+			),
+			runAsPullRequestOperator: vi.fn(async (_project, _prNumber, fn) =>
+				fn({ workerId: 'worker-1', workerName: 'mbp' }),
+			),
+			releaseReviewDispatch: vi.fn(async () => undefined),
 		} as unknown as typeof deps;
 	});
 
@@ -1044,6 +1150,7 @@ describe('resumeSharedCheckFailures', () => {
 		);
 		expect(deps.resolveEpisode).not.toHaveBeenCalled();
 		expect(resumeMerge).not.toHaveBeenCalled();
+		expect(rerunFailedChecks).not.toHaveBeenCalled();
 	});
 
 	it('resumes each affected pull request once and then resolves the episode when the base advanced green', async () => {
@@ -1191,5 +1298,444 @@ describe('resumeSharedCheckFailures', () => {
 		deps.listStandingEpisodesForRepository.mockRejectedValue(new Error('db down'));
 		await expect(resumeSharedCheckFailures(input(), deps)).resolves.toBeUndefined();
 		expect(resumeMerge).not.toHaveBeenCalled();
+	});
+
+	describe('spaced re-runs (issue #1491)', () => {
+		// The base has not moved: the pass is about the spaced re-runs alone.
+		const sameBase = () => input({ baseHeadSha: 'base-1' });
+		const due = (overrides: Partial<StandingSharedCheckFailureEpisode> = {}) =>
+			standing({ rerunCount: 0, ...overrides });
+		const awaiting = (overrides: Partial<StandingSharedCheckFailureEpisode> = {}) =>
+			standing({
+				rerunCount: 1,
+				lastRerunAt: new Date(NOW.getTime() - 10 * 60 * 1000),
+				rerunPrNumber: '10',
+				rerunHeadSha: 'h10',
+				lastRerunResult: null,
+				...overrides,
+			});
+		const red = (): AggregateCheckStatus => ({
+			totalCount: 2,
+			checkRuns: [
+				{ name: 'Verify', status: 'completed', conclusion: 'failure' },
+				{ name: 'lint', status: 'completed', conclusion: 'success' },
+			],
+		});
+
+		it('requests the due re-run once, on the newest affected head, as its operator', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.claimEpisodeRerun).toHaveBeenCalledWith('episode-1', 0, {
+				prNumber: '10',
+				headSha: 'h10',
+			});
+			expect(deps.runAsPullRequestOperator).toHaveBeenCalledWith(
+				PROJECT,
+				'10',
+				expect.any(Function),
+			);
+			expect(rerunFailedChecks).toHaveBeenCalledTimes(1);
+			expect(rerunFailedChecks).toHaveBeenCalledWith(PROJECT, 'h10', 'implementer');
+			// So the green re-run's own `checks` event re-arms the merge rather than dropping.
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h10'));
+			expect(deps.claimEpisodeRerun.mock.invocationCallOrder[0]).toBeLessThan(
+				rerunFailedChecks.mock.invocationCallOrder[0] ?? 0,
+			);
+			expect(deps.releaseEpisodeRerun).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+			expect(resumeMerge).not.toHaveBeenCalled();
+		});
+
+		it('requests nothing when another pass claimed the attempt', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			deps.claimEpisodeRerun.mockResolvedValueOnce(false);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(rerunFailedChecks).not.toHaveBeenCalled();
+		});
+
+		it('skips a closed, moved or operator-owned head for the next newest one', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+				{ prNumber: '13', headSha: 'h13' },
+			]);
+			getPullRequest
+				.mockResolvedValueOnce(pullRequest({ state: 'closed', headSha: 'h10' }))
+				.mockResolvedValueOnce(pullRequest({ headSha: 'newer' }));
+			deps.getApprovedHeadSlot.mockResolvedValueOnce({
+				checksRerunAt: null,
+				checksRerunAttempts: 3,
+				operatorNotifiedAt: NOW,
+			});
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.claimEpisodeRerun).toHaveBeenCalledWith('episode-1', 0, {
+				prNumber: '13',
+				headSha: 'h13',
+			});
+		});
+
+		it('claims nothing when no affected head qualifies', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			getPullRequest
+				.mockResolvedValueOnce(pullRequest({ state: 'closed', headSha: 'h10' }))
+				.mockRejectedValueOnce(new Error('502'));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.claimEpisodeRerun).not.toHaveBeenCalled();
+			expect(rerunFailedChecks).not.toHaveBeenCalled();
+		});
+
+		it('hands the claim back on a provider error, so the next pass retries', async () => {
+			const episode = due();
+			deps.listStandingEpisodesForRepository.mockResolvedValue([episode]);
+			rerunFailedChecks.mockResolvedValueOnce({ status: 'provider-error', message: '502' });
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseEpisodeRerun).toHaveBeenCalledWith(episode);
+			expect(deps.releaseReviewDispatch).not.toHaveBeenCalled();
+			expect(logger.warn).toHaveBeenCalledWith(
+				'shared check failure: could not request the spaced re-run — retrying next pass',
+				expect.objectContaining({ episodeId: 'episode-1', prNumber: '10' }),
+			);
+		});
+
+		it('hands the claim back when the provider throws', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			rerunFailedChecks.mockRejectedValueOnce(new Error('boom'));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseEpisodeRerun).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([
+			['nothing-to-rerun', async () => ({ status: 'nothing-to-rerun' }) as const],
+			['unsupported', async () => ({ status: 'unsupported', message: 'no API' }) as const],
+		])('keeps the attempt spent when the provider answers %s', async (_name, answer) => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			rerunFailedChecks.mockImplementationOnce(answer);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseEpisodeRerun).not.toHaveBeenCalled();
+			expect(deps.releaseReviewDispatch).not.toHaveBeenCalled();
+		});
+
+		it('keeps the attempt spent when there is no operator to re-run as', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			deps.runAsPullRequestOperator.mockRejectedValueOnce(
+				new PullRequestOperatorUnavailableError('no worker'),
+			);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseEpisodeRerun).not.toHaveBeenCalled();
+		});
+
+		it('requests nothing before the next one is due', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([
+				due({ openedAt: new Date(NOW.getTime() - 30 * 60 * 1000) }),
+			]);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.claimEpisodeRerun).not.toHaveBeenCalled();
+		});
+
+		it('reads nothing while the requested re-run is still settling', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([
+				awaiting({ lastRerunAt: new Date(NOW.getTime() - 30_000) }),
+			]);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(getAggregateCheckStatus).not.toHaveBeenCalled();
+			expect(deps.claimEpisodeRerun).not.toHaveBeenCalled();
+		});
+
+		it('resumes the re-run head, re-runs the check on every other affected head, and resolves rerun-passed', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(getAggregateCheckStatus).toHaveBeenCalledWith(PROJECT, 'h10', 'reviewer');
+			// The re-run head is green: merge automation's resume.
+			expect(resumeMerge).toHaveBeenCalledTimes(1);
+			expect(resumeMerge).toHaveBeenCalledWith({
+				prNumber: '10',
+				headSha: 'h10',
+				episodeId: 'episode-1',
+				project: PROJECT,
+			});
+			// The other head is still red on an unmoved base: its check is re-run too,
+			// as its operator, and its claim released so its green event re-arms it.
+			expect(deps.runAsPullRequestOperator).toHaveBeenCalledWith(
+				PROJECT,
+				'11',
+				expect.any(Function),
+			);
+			expect(rerunFailedChecks).toHaveBeenCalledTimes(1);
+			expect(rerunFailedChecks).toHaveBeenCalledWith(PROJECT, 'h11', 'implementer');
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledTimes(1);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h11'));
+			expect(deps.recordEpisodeRerunResult).toHaveBeenCalledWith('episode-1', 1, 'passed');
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+			expect(rerunFailedChecks.mock.invocationCallOrder.at(-1)).toBeLessThan(
+				deps.resolveEpisode.mock.invocationCallOrder[0] ?? 0,
+			);
+			expect(deps.claimEpisodeRerun).not.toHaveBeenCalled();
+		});
+
+		it('on rerun-passed, re-runs the episode check on every other affected head still open on its sighted head', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+				{ prNumber: '13', headSha: 'h13' },
+				{ prNumber: '14', headSha: 'h14' },
+			]);
+			getPullRequest.mockImplementation(async (_p: ProjectConfig, n: number) =>
+				n === 11
+					? pullRequest({ state: 'closed', headSha: 'h11' })
+					: n === 12
+						? pullRequest({ headSha: 'newer' })
+						: pullRequest({ number: n, headSha: `h${n}` }),
+			);
+			deps.getApprovedHeadSlot.mockImplementation(async (key: { prNumber: string }) => ({
+				checksRerunAt: null,
+				checksRerunAttempts: key.prNumber === '13' ? 3 : 0,
+				operatorNotifiedAt: key.prNumber === '13' ? NOW : null,
+			}));
+			try {
+				await resumeSharedCheckFailures(sameBase(), deps);
+			} finally {
+				getPullRequest.mockImplementation(async (_p: ProjectConfig, n: number) =>
+					pullRequest({ number: n, headSha: `h${n}` }),
+				);
+			}
+			// Not the representative (#10), not closed (#11), moved (#12) or operator-owned (#13).
+			expect(rerunFailedChecks).toHaveBeenCalledTimes(1);
+			expect(rerunFailedChecks).toHaveBeenCalledWith(PROJECT, 'h14', 'implementer');
+			expect(resumeMerge).toHaveBeenCalledTimes(1);
+			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '10' }));
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('a provider error re-running a non-representative head leaves the verdict awaited for the next pass', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			rerunFailedChecks.mockResolvedValueOnce({ status: 'provider-error', message: '502' });
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseReviewDispatch).not.toHaveBeenCalled();
+			expect(deps.recordEpisodeRerunResult).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+			expect(logger.warn).toHaveBeenCalledWith(
+				'shared check failure: could not re-run the check on an affected head — retrying next pass',
+				expect.objectContaining({ episodeId: 'episode-1', prNumber: '11' }),
+			);
+
+			expect(deps.releaseEpisodeRerunPassedHead).toHaveBeenCalledWith('episode-1', {
+				prNumber: '11',
+				headSha: 'h11',
+			});
+
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(rerunFailedChecks).toHaveBeenCalledTimes(2);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h11'));
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('a retry pass after a provider error on one non-representative head does not re-run the check again on another head already re-run on an earlier pass', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+			]);
+			// #11's operator credential is rejected on every pass; #12 is re-run.
+			rerunFailedChecks.mockImplementation(async (_p: ProjectConfig, sha: string) =>
+				sha === 'h11'
+					? { status: 'provider-error', message: '401' }
+					: { status: 'requested', checks: ['Verify'] },
+			);
+			try {
+				await resumeSharedCheckFailures(sameBase(), deps);
+				await resumeSharedCheckFailures(sameBase(), deps);
+				await resumeSharedCheckFailures(sameBase(), deps);
+			} finally {
+				rerunFailedChecks.mockImplementation(async () => ({
+					status: 'requested',
+					checks: ['Verify'],
+				}));
+			}
+			const forHead = (sha: string) =>
+				rerunFailedChecks.mock.calls.filter(([, headSha]) => headSha === sha).length;
+			expect(forHead('h12')).toBe(1);
+			expect(forHead('h11')).toBe(3);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledTimes(1);
+			expect(deps.releaseReviewDispatch).toHaveBeenCalledWith(expect.stringContaining('h12'));
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+		});
+
+		it('a head re-run on an earlier pass counts as settled, so the episode resolves rerun-passed once the erroring head succeeds', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.listEpisodeAffectedHeads.mockResolvedValue([
+				{ prNumber: '10', headSha: 'h10' },
+				{ prNumber: '11', headSha: 'h11' },
+				{ prNumber: '12', headSha: 'h12' },
+			]);
+			rerunFailedChecks.mockImplementationOnce(async () => ({
+				status: 'provider-error',
+				message: '502',
+			}));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+
+			await resumeSharedCheckFailures(sameBase(), deps);
+			const forHead = (sha: string) =>
+				rerunFailedChecks.mock.calls.filter(([, headSha]) => headSha === sha).length;
+			expect(forHead('h11')).toBe(2);
+			expect(forHead('h12')).toBe(1);
+			expect(resumeMerge).toHaveBeenCalledTimes(2);
+			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '10' }));
+			expect(deps.recordEpisodeRerunResult).toHaveBeenCalledWith('episode-1', 1, 'passed');
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('treats a provider that throws re-running a non-representative head as unsettled', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			rerunFailedChecks.mockRejectedValueOnce(new Error('boom'));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['nothing-to-rerun', async () => ({ status: 'nothing-to-rerun' }) as const],
+			['unsupported', async () => ({ status: 'unsupported', message: 'no API' }) as const],
+		])("falls back to merge automation's resume for a non-representative head when the provider answers %s", async (_name, answer) => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			rerunFailedChecks.mockImplementationOnce(answer);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.releaseReviewDispatch).not.toHaveBeenCalled();
+			// Not requested: the head's claim is handed back.
+			expect(deps.releaseEpisodeRerunPassedHead).toHaveBeenCalledWith('episode-1', {
+				prNumber: '11',
+				headSha: 'h11',
+			});
+			expect(resumeMerge).toHaveBeenCalledTimes(2);
+			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '11' }));
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it("falls back to merge automation's resume when there is no operator to re-run a non-representative head as", async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			deps.runAsPullRequestOperator.mockRejectedValueOnce(
+				new PullRequestOperatorUnavailableError('no worker'),
+			);
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(resumeMerge).toHaveBeenCalledWith(expect.objectContaining({ prNumber: '11' }));
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('counts the check passing as passed even when another check fails', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			getAggregateCheckStatus.mockResolvedValueOnce({
+				totalCount: 2,
+				checkRuns: [
+					{ name: 'Verify', status: 'completed', conclusion: 'success' },
+					{ name: 'lint', status: 'completed', conclusion: 'failure' },
+				],
+			});
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('keeps the episode standing, with the verdict awaited, when a head cannot be settled', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			resumeMerge.mockResolvedValueOnce('failed');
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.recordEpisodeRerunResult).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'rerun-passed');
+		});
+
+		it('records a red re-run failed and keeps the episode standing', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			getAggregateCheckStatus.mockResolvedValueOnce(red());
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.recordEpisodeRerunResult).toHaveBeenCalledWith('episode-1', 1, 'failed');
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+			expect(resumeMerge).not.toHaveBeenCalled();
+		});
+
+		it('waits while the re-run is still running', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			getAggregateCheckStatus.mockResolvedValueOnce({
+				totalCount: 1,
+				checkRuns: [{ name: 'Verify', status: 'in_progress', conclusion: null }],
+			});
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.recordEpisodeRerunResult).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+		});
+
+		it('leaves the verdict for the next pass when the read fails', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([awaiting()]);
+			getAggregateCheckStatus.mockRejectedValueOnce(new Error('502'));
+			await resumeSharedCheckFailures(sameBase(), deps);
+			expect(deps.recordEpisodeRerunResult).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).not.toHaveBeenCalled();
+		});
+
+		it('re-runs nothing once the base moved on — base-advanced owns the episode', async () => {
+			deps.listStandingEpisodesForRepository.mockResolvedValue([due()]);
+			await resumeSharedCheckFailures(input(), deps);
+			expect(rerunFailedChecks).not.toHaveBeenCalled();
+			expect(deps.resolveEpisode).toHaveBeenCalledWith('episode-1', 'base-advanced');
+		});
+	});
+});
+
+describe('nextSpacedRerunDue', () => {
+	const openedAt = new Date('2026-11-15T00:00:00.000Z');
+
+	it('schedules the re-runs 1 h, 3 h and 6 h after the episode opened, then none', () => {
+		expect(SPACED_RERUN_OFFSETS_MS).toEqual([HOUR, 3 * HOUR, 6 * HOUR]);
+		expect(MAX_SPACED_RERUNS).toBe(3);
+		expect(nextSpacedRerunDue({ openedAt, rerunCount: 0 })).toEqual(
+			new Date(openedAt.getTime() + HOUR),
+		);
+		expect(nextSpacedRerunDue({ openedAt, rerunCount: 1 })).toEqual(
+			new Date(openedAt.getTime() + 3 * HOUR),
+		);
+		expect(nextSpacedRerunDue({ openedAt, rerunCount: 2 })).toEqual(
+			new Date(openedAt.getTime() + 6 * HOUR),
+		);
+		expect(nextSpacedRerunDue({ openedAt, rerunCount: 3 })).toBeNull();
+	});
+});
+
+describe('spacedRerunStep', () => {
+	const openedAt = new Date('2026-11-15T00:00:00.000Z');
+	const at = (ms: number) => new Date(openedAt.getTime() + ms);
+	const idle = { openedAt, lastRerunAt: null, rerunHeadSha: null, lastRerunResult: null };
+
+	it.each([
+		[0, HOUR - 1, 'none'],
+		[0, HOUR, 'request'],
+		[1, 3 * HOUR - 1, 'none'],
+		[1, 3 * HOUR, 'request'],
+		[2, 6 * HOUR, 'request'],
+		[3, 23 * HOUR, 'none'],
+	] as const)('with %i spent at +%i ms answers %s', (rerunCount, offset, expected) => {
+		const settled =
+			rerunCount === 0
+				? idle
+				: { ...idle, lastRerunAt: openedAt, rerunHeadSha: 'h', lastRerunResult: 'failed' as const };
+		expect(spacedRerunStep({ ...settled, rerunCount }, at(offset))).toBe(expected);
+	});
+
+	it('settles inside RERUN_SETTLE_MS of the request, then evaluates — and requests nothing meanwhile', () => {
+		const pending = {
+			openedAt,
+			rerunCount: 1,
+			lastRerunAt: at(HOUR),
+			rerunHeadSha: 'h',
+			lastRerunResult: null,
+		};
+		expect(spacedRerunStep(pending, at(HOUR + 60_000))).toBe('settling');
+		expect(spacedRerunStep(pending, at(HOUR + 2 * 60_000))).toBe('evaluate');
+		// Still awaiting its verdict when the next falls due: that one waits.
+		expect(spacedRerunStep(pending, at(3 * HOUR))).toBe('evaluate');
 	});
 });

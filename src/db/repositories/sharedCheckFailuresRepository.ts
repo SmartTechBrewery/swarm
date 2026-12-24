@@ -20,6 +20,13 @@
  * exemption ({@link isSharedCheckRepairTask}) and the standing repairs a repair
  * pull request must not be absorbed into ({@link findStandingEpisodeRepairTasks}).
  *
+ * The spaced re-runs (issue #1491) add a once-per-attempt claim on re-running the
+ * episode's check ({@link claimEpisodeRerun}), its rollback when the provider could
+ * not be asked ({@link releaseEpisodeRerun}), and the re-run's verdict
+ * ({@link recordEpisodeRerunResult}); a passing one resolves the episode
+ * `rerun-passed` through {@link resolveEpisode}, and that resolution is read back
+ * ({@link findRerunPassedResolutions}) so the sightings it disproved open nothing.
+ *
  * The dashboard's view of that repair (issue #1493) reads it back: the episode a
  * report run belongs to ({@link listSharedCheckReportEpisodeIds}) and each
  * episode's recorded repair with its task's runs ({@link readEpisodeRepairs}).
@@ -78,10 +85,26 @@ export interface SharedCheckFailureEpisode {
 export interface StandingSharedCheckFailureEpisode extends SharedCheckFailureEpisode {
 	/** The base branch's head when the episode opened; `null` until a read stamps it. */
 	baseHeadSha: string | null;
+	/** The spaced re-runs claimed so far (issue #1491). */
+	rerunCount: number;
+	/** When the latest spaced re-run was requested; `null` before the first. */
+	lastRerunAt: Date | null;
+	/** The head the latest spaced re-run was requested on. */
+	rerunHeadSha: string | null;
+	/** The pull request whose head that was. */
+	rerunPrNumber: string | null;
+	/** The latest spaced re-run's verdict; `null` while it is awaited (or before the first). */
+	lastRerunResult: SpacedRerunResult | null;
 }
 
-/** Why an episode stopped standing — `expired` (phase 1) or `base-advanced` (issue #1471). */
-export type SharedCheckFailureResolution = 'expired' | 'base-advanced';
+/** A spaced re-run's verdict (issue #1491). */
+export type SpacedRerunResult = 'passed' | 'failed';
+
+/**
+ * Why an episode stopped standing — `expired` (phase 1), `base-advanced` (issue
+ * #1471) or `rerun-passed` (issue #1491).
+ */
+export type SharedCheckFailureResolution = 'expired' | 'base-advanced' | 'rerun-passed';
 
 const episodeColumns = {
 	id: sharedCheckFailureEpisodes.id,
@@ -264,8 +287,16 @@ export async function listStandingEpisodesForRepository(
 	repository: string,
 	openedAfter: Date,
 ): Promise<StandingSharedCheckFailureEpisode[]> {
-	return await getDb()
-		.select({ ...episodeColumns, baseHeadSha: sharedCheckFailureEpisodes.baseHeadSha })
+	const rows = await getDb()
+		.select({
+			...episodeColumns,
+			baseHeadSha: sharedCheckFailureEpisodes.baseHeadSha,
+			rerunCount: sharedCheckFailureEpisodes.rerunCount,
+			lastRerunAt: sharedCheckFailureEpisodes.lastRerunAt,
+			rerunHeadSha: sharedCheckFailureEpisodes.rerunHeadSha,
+			rerunPrNumber: sharedCheckFailureEpisodes.rerunPrNumber,
+			lastRerunResult: sharedCheckFailureEpisodes.lastRerunResult,
+		})
 		.from(sharedCheckFailureEpisodes)
 		.where(
 			and(
@@ -275,6 +306,14 @@ export async function listStandingEpisodesForRepository(
 				gt(sharedCheckFailureEpisodes.openedAt, openedAfter),
 			),
 		);
+	return rows.map((row) => ({
+		...row,
+		lastRerunResult: asSpacedRerunResult(row.lastRerunResult),
+	}));
+}
+
+function asSpacedRerunResult(value: string | null): SpacedRerunResult | null {
+	return value === 'passed' || value === 'failed' ? value : null;
 }
 
 /**
@@ -391,6 +430,43 @@ export async function recordEpisodeRepair(
 }
 
 /**
+ * When each of `checks` last had an episode resolved `rerun-passed` at or after
+ * `resolvedAfter` (issue #1491) — a check with none is absent. Read so a sighting
+ * made before a spaced re-run proved the failure transient cannot open a fresh
+ * episode straight after it.
+ */
+export async function findRerunPassedResolutions(
+	projectId: string,
+	repository: string,
+	checks: readonly string[],
+	resolvedAfter: Date,
+): Promise<Map<string, Date>> {
+	const latest = new Map<string, Date>();
+	if (checks.length === 0) return latest;
+	const rows = await getDb()
+		.select({
+			checkName: sharedCheckFailureEpisodes.checkName,
+			resolvedAt: sharedCheckFailureEpisodes.resolvedAt,
+		})
+		.from(sharedCheckFailureEpisodes)
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.projectId, projectId),
+				eq(sharedCheckFailureEpisodes.repository, repository),
+				inArray(sharedCheckFailureEpisodes.checkName, [...checks]),
+				eq(sharedCheckFailureEpisodes.resolution, 'rerun-passed'),
+				gte(sharedCheckFailureEpisodes.resolvedAt, resolvedAfter),
+			),
+		);
+	for (const { checkName, resolvedAt } of rows) {
+		if (!resolvedAt) continue;
+		const known = latest.get(checkName);
+		if (!known || resolvedAt > known) latest.set(checkName, resolvedAt);
+	}
+	return latest;
+}
+
+/**
  * Whether `taskId` is the repair task of an episode of this repository that is
  * unresolved, or was resolved at or after `resolvedAfter` — the WIP limit's
  * exemption (issue #1489). The grace after resolution covers a repair whose
@@ -452,6 +528,152 @@ export async function findStandingEpisodeRepairTasks(
 	return rows.flatMap(({ checkName, repairTaskId }) =>
 		repairTaskId ? [{ checkName, repairTaskId }] : [],
 	);
+}
+
+/**
+ * Claim an episode's next spaced re-run (issue #1491) on `head`. A compare-and-swap
+ * on `rerun_count`: it applies only while the count is still `expectedCount`, the
+ * episode is unresolved, and no earlier re-run awaits its verdict — so of every
+ * caller that read the same count exactly one wins, `true` only for that one. The
+ * claim records the head and the instant, and clears the previous verdict.
+ */
+export async function claimEpisodeRerun(
+	episodeId: string,
+	expectedCount: number,
+	head: { prNumber: string; headSha: string },
+): Promise<boolean> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunCount: expectedCount + 1,
+			lastRerunAt: new Date(),
+			rerunPrNumber: head.prNumber,
+			rerunHeadSha: head.headSha,
+			lastRerunResult: null,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				eq(sharedCheckFailureEpisodes.rerunCount, expectedCount),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				or(
+					isNull(sharedCheckFailureEpisodes.rerunHeadSha),
+					isNotNull(sharedCheckFailureEpisodes.lastRerunResult),
+				),
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/**
+ * Hand back a spaced re-run claimed from `before` (the episode as read before
+ * {@link claimEpisodeRerun}) when the provider could not be asked — restoring the
+ * count and the previous re-run's record, so the next pass claims the same attempt
+ * again. Applies only while the claim is still the one taken from `before`.
+ */
+export async function releaseEpisodeRerun(
+	before: Pick<
+		StandingSharedCheckFailureEpisode,
+		'id' | 'rerunCount' | 'lastRerunAt' | 'rerunHeadSha' | 'rerunPrNumber' | 'lastRerunResult'
+	>,
+): Promise<void> {
+	await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunCount: before.rerunCount,
+			lastRerunAt: before.lastRerunAt,
+			rerunHeadSha: before.rerunHeadSha,
+			rerunPrNumber: before.rerunPrNumber,
+			lastRerunResult: before.lastRerunResult,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, before.id),
+				eq(sharedCheckFailureEpisodes.rerunCount, before.rerunCount + 1),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				isNull(sharedCheckFailureEpisodes.lastRerunResult),
+			),
+		);
+}
+
+/**
+ * Record spaced re-run `rerunCount`'s verdict (issue #1491). Conditional on that
+ * re-run still being the latest and still awaiting its verdict, so it is written
+ * once — `true` only for the caller that wrote it.
+ */
+export async function recordEpisodeRerunResult(
+	episodeId: string,
+	rerunCount: number,
+	result: SpacedRerunResult,
+): Promise<boolean> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({ lastRerunResult: result })
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				eq(sharedCheckFailureEpisodes.rerunCount, rerunCount),
+				isNotNull(sharedCheckFailureEpisodes.rerunHeadSha),
+				isNull(sharedCheckFailureEpisodes.lastRerunResult),
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/** An affected head's key in `rerun_passed_heads`. */
+function rerunPassedHeadKey(head: { prNumber: string; headSha: string }): string {
+	return `${head.prNumber}:${head.headSha}`;
+}
+
+/**
+ * Claim the once-only re-run of an episode's check on one *other* affected head
+ * after a spaced re-run passed (issue #1491) — a conditional append of the head's
+ * key to `rerun_passed_heads`, applied only while the episode is unresolved and the
+ * key is absent, so of every caller (or pass) asking for the same head exactly one
+ * wins, `true` only for that one.
+ */
+export async function claimEpisodeRerunPassedHead(
+	episodeId: string,
+	head: { prNumber: string; headSha: string },
+): Promise<boolean> {
+	const key = rerunPassedHeadKey(head);
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunPassedHeads: sql`${sharedCheckFailureEpisodes.rerunPassedHeads} || jsonb_build_array(${key}::text)`,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				sql`NOT (${sharedCheckFailureEpisodes.rerunPassedHeads} ? ${key}::text)`,
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/**
+ * Hand back a head claimed by {@link claimEpisodeRerunPassedHead} when its re-run
+ * was not requested, so a later pass may ask for it again.
+ */
+export async function releaseEpisodeRerunPassedHead(
+	episodeId: string,
+	head: { prNumber: string; headSha: string },
+): Promise<void> {
+	await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			rerunPassedHeads: sql`${sharedCheckFailureEpisodes.rerunPassedHeads} - ${rerunPassedHeadKey(head)}::text`,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+			),
+		);
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

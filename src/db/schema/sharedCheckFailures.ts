@@ -111,6 +111,19 @@ export interface SharedCheckRepairAttempt {
  * and the approved-head policy can keep the repair's own pull request out of the
  * episode it repairs.
  *
+ * The five `rerun_*` / `last_rerun_*` columns are the spaced re-runs (issue
+ * #1491): while the base has not moved, SWARM re-runs the failing check on one
+ * representative affected head about 1 h, 3 h and 6 h after the episode opened.
+ * `rerun_count` is the attempts claimed — the claim is a conditional update on it;
+ * `last_rerun_at` when the latest was requested; `rerun_pr_number` /
+ * `rerun_head_sha` the head it was requested on; `last_rerun_result` `null` while
+ * that re-run awaits its verdict, then `passed` or `failed`. A passing re-run
+ * resolves the episode `rerun-passed`. Before it does, every other affected head
+ * has the check re-run once too: `rerun_passed_heads` holds the
+ * `<prNumber>:<headSha>` key of each head whose re-run was requested, claimed by a
+ * conditional append, so a pass retrying an unsettled head never re-runs a head an
+ * earlier pass already re-ran.
+ *
  * `failure_signature` is the failure the episode opened on (issue #1492): the
  * #1474 signature — the check's latest attempt and its first failed step — of the
  * head whose sighting opened it, written with the row. A head failing the same
@@ -142,7 +155,7 @@ export const sharedCheckFailureEpisodes = pgTable(
 		/** When the once-only report was claimed; `null` until a caller wins it. */
 		reportedAt: timestamp('reported_at'),
 		resolvedAt: timestamp('resolved_at'),
-		/** Why it was resolved — `expired` or `base-advanced`. */
+		/** Why it was resolved — `expired`, `base-advanced` or `rerun-passed`. */
 		resolution: text('resolution'),
 		/** The base branch's head when the episode opened; `null` until a read stamps it. */
 		baseHeadSha: text('base_head_sha'),
@@ -152,6 +165,24 @@ export const sharedCheckFailureEpisodes = pgTable(
 		repairWorkItemId: text('repair_work_item_id'),
 		/** The task id the repair card's Implementation runs as, once filed. */
 		repairTaskId: text('repair_task_id'),
+		/** How many spaced re-runs were claimed (issue #1491), at most three. */
+		rerunCount: integer('rerun_count').default(0).notNull(),
+		/** When the latest spaced re-run was requested; `null` before the first. */
+		lastRerunAt: timestamp('last_rerun_at'),
+		/** The head the latest spaced re-run was requested on. */
+		rerunHeadSha: text('rerun_head_sha'),
+		/** The pull request whose head that was. */
+		rerunPrNumber: text('rerun_pr_number'),
+		/** The latest spaced re-run's verdict — `passed` or `failed`; `null` while awaited. */
+		lastRerunResult: text('last_rerun_result'),
+		/**
+		 * The other affected heads (`<prNumber>:<headSha>`) the check was re-run on
+		 * after a spaced re-run passed — the once-only claim per head (issue #1491).
+		 */
+		rerunPassedHeads: jsonb('rerun_passed_heads')
+			.$type<string[]>()
+			.notNull()
+			.default(sql`'[]'::jsonb`),
 		/** The #1474 failure signature of the check on the head that opened it (issue #1492). */
 		failureSignature: jsonb('failure_signature').$type<AdjudicatedFailureSignature>(),
 		/** How many repair cards were filed for the episode (issue #1490). */
