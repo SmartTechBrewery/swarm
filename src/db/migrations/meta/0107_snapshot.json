@@ -1,5 +1,5 @@
 {
-  "id": "8a26e548-7d33-49e1-92b3-fbaf49cc52ca",
+  "id": "2038d3fe-45f6-4ce5-8263-7c25871bd233",
   "prevId": "12336173-0564-42c4-b25a-db7946b9f3dd",
   "version": "7",
   "dialect": "postgresql",
@@ -4569,9 +4569,29 @@
           "primaryKey": false,
           "notNull": false
         },
-        "failure_signature": {
-          "name": "failure_signature",
+        "repair_attempts": {
+          "name": "repair_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "repair_history": {
+          "name": "repair_history",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "repair_merged_at": {
+          "name": "repair_merged_at",
+          "type": "timestamp",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "repair_exhausted_reported_at": {
+          "name": "repair_exhausted_reported_at",
+          "type": "timestamp",
           "primaryKey": false,
           "notNull": false
         }

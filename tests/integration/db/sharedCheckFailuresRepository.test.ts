@@ -1,8 +1,11 @@
+import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getDb } from '../../../src/db/client.js';
 import {
 	claimEpisodeRepair,
+	claimEpisodeRepairExhaustedReport,
 	claimEpisodeReport,
+	claimNextEpisodeRepairAttempt,
 	findStandingEpisodeCheckForHead,
 	findStandingEpisodeRepairTasks,
 	findStandingEpisodes,
@@ -10,10 +13,13 @@ import {
 	listEpisodeAffectedHeads,
 	listRecentCheckFailureObservations,
 	listStandingEpisodesForRepository,
+	listStandingRepairEpisodes,
+	markEpisodeRepairMerged,
 	openEpisode,
 	recordCheckFailureObservations,
 	recordEpisodeRepair,
 	resolveEpisode,
+	type SharedCheckRepairAttempt,
 	stampEpisodeBaseHead,
 } from '../../../src/db/repositories/sharedCheckFailuresRepository.js';
 import {
@@ -224,5 +230,107 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('sharedCheckFailuresReposi
 		expect(
 			await isSharedCheckRepairTask(PROJECT_ID, REPO, '900', new Date(Date.now() + HOUR)),
 		).toBe(false);
+	});
+
+	// issue #1490 — the repair bound's claims are conditional updates keyed on the
+	// failed attempt's task and count, so only Postgres can prove one winner each.
+	describe('repair attempts (issue #1490)', () => {
+		const failedAttempt = (
+			overrides: Partial<SharedCheckRepairAttempt> = {},
+		): SharedCheckRepairAttempt => ({
+			attempt: 1,
+			workItemId: 'card-1',
+			taskId: '900',
+			prNumber: null,
+			outcome: 'implementation-failed',
+			endedAt: new Date().toISOString(),
+			...overrides,
+		});
+
+		async function repairing(check = 'Verify') {
+			const { episode } = await openEpisode(PROJECT_ID, REPO, check, longAgo());
+			await claimEpisodeRepair(episode.id);
+			await recordEpisodeRepair(episode.id, { workItemId: 'card-1', taskId: '900' });
+			return episode;
+		}
+
+		it('lists a standing episode with an active repair as its first attempt', async () => {
+			const episode = await repairing();
+			await openEpisode(PROJECT_ID, REPO, 'lint', longAgo());
+
+			expect(await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo())).toEqual([
+				expect.objectContaining({
+					id: episode.id,
+					checkName: 'Verify',
+					repairWorkItemId: 'card-1',
+					repairTaskId: '900',
+					repairAttempts: 1,
+					repairHistory: [],
+					repairMergedAt: null,
+				}),
+			]);
+		});
+
+		it('records the first sighting of a merge once, for the active task only', async () => {
+			const episode = await repairing();
+			expect(await markEpisodeRepairMerged(episode.id, '901')).toBe(false);
+			expect(await markEpisodeRepairMerged(episode.id, '900')).toBe(true);
+			expect(await markEpisodeRepairMerged(episode.id, '900')).toBe(false);
+			const [listed] = await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo());
+			expect(listed?.repairMergedAt).toBeInstanceOf(Date);
+		});
+
+		it('lets one caller claim the next attempt, appending the failed one and clearing the repair', async () => {
+			const episode = await repairing();
+			await markEpisodeRepairMerged(episode.id, '900');
+			const failed = failedAttempt();
+			const claims = await Promise.all([
+				claimNextEpisodeRepairAttempt(episode.id, failed),
+				claimNextEpisodeRepairAttempt(episode.id, failed),
+			]);
+			expect(claims.filter(Boolean)).toHaveLength(1);
+
+			const [row] = await getDb()
+				.select()
+				.from(sharedCheckFailureEpisodes)
+				.where(eq(sharedCheckFailureEpisodes.id, episode.id));
+			expect(row).toMatchObject({
+				repairAttempts: 2,
+				repairHistory: [failed],
+				repairTaskId: null,
+				repairWorkItemId: null,
+				repairMergedAt: null,
+			});
+			// With no active repair it is no longer followed up …
+			expect(await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo())).toEqual([]);
+
+			// … until the next card is recorded; a stale claim on the old task loses.
+			await recordEpisodeRepair(episode.id, { workItemId: 'card-2', taskId: '902' });
+			expect(await claimNextEpisodeRepairAttempt(episode.id, failed)).toBe(false);
+			const [listed] = await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo());
+			expect(listed).toMatchObject({ repairTaskId: '902', repairAttempts: 2 });
+		});
+
+		it('claims no next attempt on a resolved episode', async () => {
+			const episode = await repairing();
+			await resolveEpisode(episode.id, 'base-advanced');
+			expect(await claimNextEpisodeRepairAttempt(episode.id, failedAttempt())).toBe(false);
+		});
+
+		it('lets one caller claim the exhaustion report, answering the whole history', async () => {
+			const episode = await repairing();
+			const first = failedAttempt();
+			await claimNextEpisodeRepairAttempt(episode.id, first);
+			await recordEpisodeRepair(episode.id, { workItemId: 'card-2', taskId: '902' });
+			const last = failedAttempt({ attempt: 2, workItemId: 'card-2', taskId: '902' });
+
+			expect(await claimEpisodeRepairExhaustedReport(episode.id, failedAttempt())).toBeNull();
+			const claims = await Promise.all([
+				claimEpisodeRepairExhaustedReport(episode.id, last),
+				claimEpisodeRepairExhaustedReport(episode.id, last),
+			]);
+			expect(claims.filter((history) => history !== null)).toEqual([[first, last]]);
+			expect(await listStandingRepairEpisodes(PROJECT_ID, REPO, longAgo())).toEqual([]);
+		});
 	});
 });

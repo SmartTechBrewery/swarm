@@ -1,5 +1,14 @@
 import { sql } from 'drizzle-orm';
-import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import {
+	index,
+	integer,
+	jsonb,
+	pgTable,
+	text,
+	timestamp,
+	uniqueIndex,
+	uuid,
+} from 'drizzle-orm/pg-core';
 import { projects } from './projects.js';
 import type { AdjudicatedFailureSignature } from './reviewVerdicts.js';
 
@@ -47,6 +56,34 @@ export const sharedCheckFailureObservations = pgTable(
 );
 
 /**
+ * Why one base-branch repair attempt failed (issue #1490): its Implementation
+ * settled terminally failed, its pull request was closed unmerged, SWARM handed
+ * its pull request to the operator (the review cap, the Respond-to-CI fix cap, or
+ * an approved head whose checks stayed red), or the episode still stood
+ * `SHARED_CHECK_REPAIR_MERGE_GRACE_MS` after its pull request merged.
+ */
+export type SharedCheckRepairFailure =
+	| 'implementation-failed'
+	| 'pull-request-closed'
+	| 'review-cap'
+	| 'ci-fix-cap'
+	| 'approved-head-handed-off'
+	| 'still-failing-after-merge';
+
+/** One ended repair attempt, as `repair_history` keeps it (issue #1490). */
+export interface SharedCheckRepairAttempt {
+	/** 1-based. */
+	attempt: number;
+	workItemId: string;
+	taskId: string;
+	/** The pull request the attempt delivered, when it delivered one. */
+	prNumber: string | null;
+	outcome: SharedCheckRepairFailure;
+	/** ISO-8601 — when SWARM recorded the attempt as failed. */
+	endedAt: string;
+}
+
+/**
  * One shared check failure (issue #1464): the same check, adjudicated `no-fix`,
  * failing on two or more open approved pull-request heads of one repository. It
  * is reported once — `reported_at` is the once-only claim — and while it
@@ -82,6 +119,15 @@ export const sharedCheckFailureObservations = pgTable(
  * keeps the absorption unconditional — and so does a signature whose step is
  * `null` (the opening head's attempt was a lost runner): a lost runner on either
  * side names no step to compare.
+ *
+ * The bound on those repairs (issue #1490): `repair_attempts` counts the repair
+ * cards filed for the episode (the first claim makes it 1), `repair_history` keeps
+ * each attempt that failed and how, `repair_merged_at` is when the base-branch-health
+ * sweep first saw the active attempt's pull request merged, and
+ * `repair_exhausted_reported_at` is the once-only claim on the report written when
+ * the last permitted attempt fails. A failed attempt's successor is claimed by a
+ * conditional update keyed on the failed task and the attempt count, which also
+ * clears `repair_task_id`/`repair_work_item_id` until the new card is recorded.
  */
 export const sharedCheckFailureEpisodes = pgTable(
 	'shared_check_failure_episodes',
@@ -108,6 +154,17 @@ export const sharedCheckFailureEpisodes = pgTable(
 		repairTaskId: text('repair_task_id'),
 		/** The #1474 failure signature of the check on the head that opened it (issue #1492). */
 		failureSignature: jsonb('failure_signature').$type<AdjudicatedFailureSignature>(),
+		/** How many repair cards were filed for the episode (issue #1490). */
+		repairAttempts: integer('repair_attempts').notNull().default(0),
+		/** Each failed repair attempt, oldest first (issue #1490). */
+		repairHistory: jsonb('repair_history')
+			.$type<SharedCheckRepairAttempt[]>()
+			.notNull()
+			.default(sql`'[]'::jsonb`),
+		/** When the sweep first saw the active attempt's pull request merged; `null` until then. */
+		repairMergedAt: timestamp('repair_merged_at'),
+		/** When the once-only repairs-exhausted report was claimed; `null` until won. */
+		repairExhaustedReportedAt: timestamp('repair_exhausted_reported_at'),
 	},
 	(table) => [
 		uniqueIndex('uq_shared_check_failure_episodes_standing')

@@ -19,6 +19,12 @@
  * ({@link recordEpisodeRepair}), and the two reads that key on that task: the WIP
  * exemption ({@link isSharedCheckRepairTask}) and the standing repairs a repair
  * pull request must not be absorbed into ({@link findStandingEpisodeRepairTasks}).
+ *
+ * The repair bound (issue #1490) adds the sweep's read of the episodes with an
+ * active repair ({@link listStandingRepairEpisodes}), the first sighting of its
+ * merge ({@link markEpisodeRepairMerged}), and two once-only claims keyed on the
+ * failed attempt's task: its successor ({@link claimNextEpisodeRepairAttempt}) and,
+ * once attempts run out, the report ({@link claimEpisodeRepairExhaustedReport}).
  */
 
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
@@ -26,8 +32,14 @@ import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, or, sql } from
 import { getDb } from '../client.js';
 import type { AdjudicatedFailureSignature } from '../schema/reviewVerdicts.js';
 import {
+	type SharedCheckRepairAttempt,
 	sharedCheckFailureEpisodes,
 	sharedCheckFailureObservations,
+} from '../schema/sharedCheckFailures.js';
+
+export type {
+	SharedCheckRepairAttempt,
+	SharedCheckRepairFailure,
 } from '../schema/sharedCheckFailures.js';
 
 /** The approved head a sighting belongs to. */
@@ -344,12 +356,13 @@ export async function listEpisodeAffectedHeads(
 /**
  * Claim an episode's once-only base-branch repair (issue #1489). Conditional on
  * `repair_claimed_at IS NULL` and on the episode still standing unresolved, so of
- * every caller exactly one wins — `true` only for that one.
+ * every caller exactly one wins — `true` only for that one. The winner's card is
+ * the episode's first repair attempt (issue #1490).
  */
 export async function claimEpisodeRepair(episodeId: string): Promise<boolean> {
 	const rows = await getDb()
 		.update(sharedCheckFailureEpisodes)
-		.set({ repairClaimedAt: new Date() })
+		.set({ repairClaimedAt: new Date(), repairAttempts: 1 })
 		.where(
 			and(
 				eq(sharedCheckFailureEpisodes.id, episodeId),
@@ -434,4 +447,139 @@ export async function findStandingEpisodeRepairTasks(
 	return rows.flatMap(({ checkName, repairTaskId }) =>
 		repairTaskId ? [{ checkName, repairTaskId }] : [],
 	);
+}
+
+/** A standing episode whose repair is active, as the sweep follows it up (issue #1490). */
+export interface StandingRepairEpisode {
+	id: string;
+	checkName: string;
+	openedAt: Date;
+	repairWorkItemId: string;
+	repairTaskId: string;
+	repairAttempts: number;
+	repairHistory: SharedCheckRepairAttempt[];
+	repairMergedAt: Date | null;
+}
+
+/**
+ * The standing episodes of one repository (unresolved, opened after `openedAfter`)
+ * with an active repair — a recorded repair task — whose exhaustion has not been
+ * reported: the ones the base-branch-health sweep follows up (issue #1490).
+ */
+export async function listStandingRepairEpisodes(
+	projectId: string,
+	repository: string,
+	openedAfter: Date,
+): Promise<StandingRepairEpisode[]> {
+	const rows = await getDb()
+		.select({
+			id: sharedCheckFailureEpisodes.id,
+			checkName: sharedCheckFailureEpisodes.checkName,
+			openedAt: sharedCheckFailureEpisodes.openedAt,
+			repairWorkItemId: sharedCheckFailureEpisodes.repairWorkItemId,
+			repairTaskId: sharedCheckFailureEpisodes.repairTaskId,
+			repairAttempts: sharedCheckFailureEpisodes.repairAttempts,
+			repairHistory: sharedCheckFailureEpisodes.repairHistory,
+			repairMergedAt: sharedCheckFailureEpisodes.repairMergedAt,
+		})
+		.from(sharedCheckFailureEpisodes)
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.projectId, projectId),
+				eq(sharedCheckFailureEpisodes.repository, repository),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				gt(sharedCheckFailureEpisodes.openedAt, openedAfter),
+				isNotNull(sharedCheckFailureEpisodes.repairTaskId),
+				isNull(sharedCheckFailureEpisodes.repairExhaustedReportedAt),
+			),
+		);
+	return rows.flatMap(({ repairWorkItemId, repairTaskId, ...row }) =>
+		repairTaskId ? [{ ...row, repairWorkItemId: repairWorkItemId ?? '', repairTaskId }] : [],
+	);
+}
+
+/**
+ * Record when the sweep first saw the active repair's pull request merged — only
+ * while `repairTaskId` is still the episode's repair and nothing was recorded, so
+ * a later pass never moves the instant the grace is measured from. `true` when
+ * this call recorded it.
+ */
+export async function markEpisodeRepairMerged(
+	episodeId: string,
+	repairTaskId: string,
+): Promise<boolean> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({ repairMergedAt: new Date() })
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				eq(sharedCheckFailureEpisodes.repairTaskId, repairTaskId),
+				isNull(sharedCheckFailureEpisodes.repairMergedAt),
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/** The history entry a failed attempt appends, as a one-element jsonb array. */
+function appendAttempt(failed: SharedCheckRepairAttempt) {
+	return sql`${sharedCheckFailureEpisodes.repairHistory} || ${JSON.stringify([failed])}::jsonb`;
+}
+
+/**
+ * Claim the next repair attempt after `failed` (issue #1490): append it to the
+ * history, count one more attempt, and clear the active repair until the new card
+ * is recorded. Conditional on the episode standing unresolved, `failed.taskId`
+ * still being its repair and `failed.attempt` still being its count, so of every
+ * caller judging the same failure exactly one wins — `true` only for that one.
+ */
+export async function claimNextEpisodeRepairAttempt(
+	episodeId: string,
+	failed: SharedCheckRepairAttempt,
+): Promise<boolean> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({
+			repairAttempts: failed.attempt + 1,
+			repairHistory: appendAttempt(failed),
+			repairTaskId: null,
+			repairWorkItemId: null,
+			repairMergedAt: null,
+		})
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.resolvedAt),
+				eq(sharedCheckFailureEpisodes.repairTaskId, failed.taskId),
+				eq(sharedCheckFailureEpisodes.repairAttempts, failed.attempt),
+			),
+		)
+		.returning({ id: sharedCheckFailureEpisodes.id });
+	return rows.length > 0;
+}
+
+/**
+ * Claim the once-only report that an episode's repairs ran out (issue #1490),
+ * appending the last failed attempt to the history in the same update.
+ * Conditional on the report being unclaimed and `failed.taskId` still being the
+ * episode's repair, so concurrent callers write it once. Answers the whole history
+ * for the winner, `null` for everyone else.
+ */
+export async function claimEpisodeRepairExhaustedReport(
+	episodeId: string,
+	failed: SharedCheckRepairAttempt,
+): Promise<SharedCheckRepairAttempt[] | null> {
+	const rows = await getDb()
+		.update(sharedCheckFailureEpisodes)
+		.set({ repairExhaustedReportedAt: new Date(), repairHistory: appendAttempt(failed) })
+		.where(
+			and(
+				eq(sharedCheckFailureEpisodes.id, episodeId),
+				isNull(sharedCheckFailureEpisodes.repairExhaustedReportedAt),
+				eq(sharedCheckFailureEpisodes.repairTaskId, failed.taskId),
+			),
+		)
+		.returning({ repairHistory: sharedCheckFailureEpisodes.repairHistory });
+	return rows[0]?.repairHistory ?? null;
 }
