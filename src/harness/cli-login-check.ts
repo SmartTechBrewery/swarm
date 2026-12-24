@@ -11,16 +11,29 @@
  * Every command, exit code and output shape below was verified against a real
  * binary rather than inferred from a flag name (ai/RULES.md §6):
  *
- *  - **Claude** (2.1.347): `claude auth status --json` — `--json` is the declared
- *    default, passed explicitly so a future default change cannot reach the parser.
- *    Logged in: exit 0 and `{"loggedIn":true,…,"loginExpiresAt":"<ISO>"}`. Logged
- *    out: exit 1 and `{"loggedIn":false,"authMethod":"none",…}`. The read is local
- *    (≈50 ms, no network), so it cannot see a login the server revoked; a stored
- *    `loginExpiresAt` already in the past is therefore read as logged out rather
- *    than trusted, which is the only expiry this command can show.
- *  - **Codex** (0.163.0): `codex login status` — logged in: exit 0 and
+ *  - **Claude** (2.1.335, 2.1.347): `claude auth status --json` — `--json` is the
+ *    declared default, passed explicitly so a future default change cannot reach
+ *    the parser. A stored claude.ai login: exit 0 and `{"loggedIn":true,
+ *    "authMethod":"claude.ai",…,"loginExpiresAt":"<ISO>"}`. Logged out: exit 1 and
+ *    `{"loggedIn":false,"authMethod":"none",…}`. The read is local (≈50 ms, no
+ *    network), so it validates nothing: with `CLAUDE_CODE_OAUTH_TOKEN` or
+ *    `ANTHROPIC_API_KEY` in the environment it answers exit 0, `loggedIn: true`,
+ *    `authMethod: "oauth_token"` / `"api_key"` and `loginExpiresAt: null` for **any**
+ *    value, an invalid or revoked one included (verified with deliberately invalid
+ *    values). A `true` there would release the record a real run's 401 just wrote,
+ *    and the next run would fail the same way every check interval (PR #1505
+ *    review). So only `authMethod: "claude.ai"` with a readable `loginExpiresAt` is
+ *    trusted: a future expiry reads as logged in, a past one as logged out. Every
+ *    other method — env token, API key, anything unknown — is "cannot tell" and
+ *    stays on the hourly backstop. A claude.ai login the server revoked before its
+ *    stored expiry is still invisible to this command.
+ *  - **Codex** (0.163.0): `codex login status` — logged in with ChatGPT: exit 0 and
  *    `Logged in using ChatGPT`; logged out: exit 1 and `Not logged in`. Both lines
- *    go to **stderr**, so both streams are read.
+ *    go to **stderr**, so both streams are read. Only the ChatGPT answer counts as
+ *    logged in: an API-key login (`Logged in using an API key …`) is read from
+ *    local state as well and cannot tell an invalid key from a valid one — the
+ *    Claude env-token trap again — so it is "cannot tell" and stays on the
+ *    backstop.
  *  - **Antigravity** (`agy` 1.6.4): `agy login --status`, declared by `agy help
  *    login` as "Check current authentication status and exit (0 if signed in, 1
  *    otherwise)". Signed in: exit 0 and `Signed in as …`; signed out: exit 1 and
@@ -107,17 +120,21 @@ export function readClaudeAuthStatus(
 	if (!status || typeof status.loggedIn !== 'boolean') return undefined;
 	if (status.loggedIn === false) return outcome.exitCode === 1 ? false : undefined;
 	if (outcome.exitCode !== 0) return undefined;
-	if (typeof status.loginExpiresAt === 'string') {
-		const expiresAt = Date.parse(status.loginExpiresAt);
-		if (Number.isFinite(expiresAt) && expiresAt <= now.getTime()) return false;
+	// Only a stored claude.ai login carries an expiry this local read can see; an
+	// env token or API key reads `loggedIn: true` whether or not it is valid.
+	if (status.authMethod !== 'claude.ai' || typeof status.loginExpiresAt !== 'string') {
+		return undefined;
 	}
-	return true;
+	const expiresAt = Date.parse(status.loginExpiresAt);
+	if (!Number.isFinite(expiresAt)) return undefined;
+	return expiresAt > now.getTime();
 }
 
 /** Read `codex login status` (its answer is on stderr). */
 export function readCodexLoginStatus(outcome: StatusCommandOutcome): boolean | undefined {
 	const text = `${outcome.stdout}\n${outcome.stderr}`;
-	if (outcome.exitCode === 0 && /^\s*Logged in\b/m.test(text)) return true;
+	// An API-key login is answered from local state and validates nothing.
+	if (outcome.exitCode === 0 && /^\s*Logged in using ChatGPT\b/m.test(text)) return true;
 	if (outcome.exitCode === 1 && /^\s*Not logged in\b/m.test(text)) return false;
 	return undefined;
 }

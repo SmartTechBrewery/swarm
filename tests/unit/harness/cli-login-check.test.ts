@@ -8,15 +8,17 @@ import {
 } from '@/harness/cli-login-check.js';
 
 /**
- * The output shapes below were captured from real binaries (claude 2.1.347, codex
- * 0.163.0, agy 1.6.4) logged in and logged out — never inferred from a flag name.
+ * The output shapes below were captured from real binaries (claude 2.1.347 and
+ * 2.1.335, codex 0.163.0, agy 1.6.4) logged in and logged out — never inferred from
+ * a flag name. The claude.ai expiry is pushed far into the future so the fixture
+ * does not start reading as expired on the real date it was captured with.
  */
 const CLAUDE_LOGGED_IN = JSON.stringify(
 	{
 		loggedIn: true,
 		authMethod: 'claude.ai',
 		apiProvider: 'firstParty',
-		loginExpiresAt: '2027-01-19T21:54:19.991Z',
+		loginExpiresAt: '2999-01-19T21:54:19.991Z',
 		subscriptionType: 'max',
 	},
 	null,
@@ -24,6 +26,24 @@ const CLAUDE_LOGGED_IN = JSON.stringify(
 );
 const CLAUDE_LOGGED_OUT = JSON.stringify(
 	{ loggedIn: false, authMethod: 'none', apiProvider: 'firstParty', loginExpiresAt: null },
+	null,
+	2,
+);
+/** `CLAUDE_CODE_OAUTH_TOKEN=<invalid> claude auth status --json` (claude 2.1.335). */
+const CLAUDE_ENV_OAUTH_TOKEN = JSON.stringify(
+	{ loggedIn: true, authMethod: 'oauth_token', apiProvider: 'firstParty', loginExpiresAt: null },
+	null,
+	2,
+);
+/** `ANTHROPIC_API_KEY=<invalid> claude auth status --json` (claude 2.1.335). */
+const CLAUDE_ENV_API_KEY = JSON.stringify(
+	{
+		loggedIn: true,
+		authMethod: 'api_key',
+		apiProvider: 'firstParty',
+		loginExpiresAt: null,
+		apiKeySource: 'ANTHROPIC_API_KEY',
+	},
 	null,
 	2,
 );
@@ -72,9 +92,44 @@ describe('checkCliLogin', () => {
 		});
 
 		it('reads a stored login past its expiry as logged out', async () => {
-			const expired = JSON.stringify({ loggedIn: true, loginExpiresAt: '2020-01-01T00:00:00Z' });
+			const expired = JSON.stringify({
+				loggedIn: true,
+				authMethod: 'claude.ai',
+				loginExpiresAt: '2020-01-01T00:00:00Z',
+			});
 			const run = runner({ [KEY]: outcome({ stdout: expired }) });
 			expect(await checkCliLogin('claude', run)).toBe(false);
+		});
+
+		// `claude auth status` validates nothing for an env-supplied credential: it
+		// answers loggedIn: true for an invalid one too, so trusting it would release
+		// the record a real run's 401 just wrote (PR #1505 review).
+		it('cannot tell for an env-supplied CLAUDE_CODE_OAUTH_TOKEN', async () => {
+			const run = runner({ [KEY]: outcome({ stdout: CLAUDE_ENV_OAUTH_TOKEN }) });
+			expect(await checkCliLogin('claude', run)).toBeUndefined();
+		});
+
+		it('cannot tell for an env-supplied ANTHROPIC_API_KEY', async () => {
+			const run = runner({ [KEY]: outcome({ stdout: CLAUDE_ENV_API_KEY }) });
+			expect(await checkCliLogin('claude', run)).toBeUndefined();
+		});
+
+		it('cannot tell for an unknown authMethod, even with a future expiry', async () => {
+			const unknown = JSON.stringify({
+				loggedIn: true,
+				authMethod: 'something-new',
+				loginExpiresAt: '2999-01-01T00:00:00Z',
+			});
+			const run = runner({ [KEY]: outcome({ stdout: unknown }) });
+			expect(await checkCliLogin('claude', run)).toBeUndefined();
+		});
+
+		it('cannot tell for a claude.ai login with no readable expiry', async () => {
+			for (const loginExpiresAt of [null, 'not-a-date']) {
+				const stdout = JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt });
+				const run = runner({ [KEY]: outcome({ stdout }) });
+				expect(await checkCliLogin('claude', run)).toBeUndefined();
+			}
 		});
 
 		it('cannot tell when the binary is missing', async () => {
@@ -95,9 +150,18 @@ describe('checkCliLogin', () => {
 	describe('codex', () => {
 		const KEY = 'codex login status';
 
-		it('is logged in on exit 0 with "Logged in" on stderr', async () => {
+		it('is logged in on exit 0 with "Logged in using ChatGPT" on stderr', async () => {
 			const run = runner({ [KEY]: outcome({ stderr: 'Logged in using ChatGPT\n' }) });
 			expect(await checkCliLogin('codex', run)).toBe(true);
+		});
+
+		// An API-key login is read from local state and cannot tell an invalid key
+		// from a valid one — the same trap as Claude's env token.
+		it('cannot tell for an API-key login', async () => {
+			const run = runner({
+				[KEY]: outcome({ stderr: 'Logged in using an API key - sk-proj-***ABCDE\n' }),
+			});
+			expect(await checkCliLogin('codex', run)).toBeUndefined();
 		});
 
 		it('is logged out on exit 1 with "Not logged in"', async () => {
