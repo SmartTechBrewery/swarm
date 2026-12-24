@@ -84,7 +84,9 @@
  *  - no re-run or notice for a check failing on several pull requests at once
  *    (issue #1464, `./shared-check-failure.ts`): while that check's episode
  *    stands, the head answers `shared-failure` and the one shared report speaks
- *    for it. A pull request failing on its own keeps the per-head policy.
+ *    for it. A pull request failing on its own keeps the per-head policy, and so
+ *    does one failing that check in a different step from the episode's (issue
+ *    #1492).
  *
  * Lives under `src/dispatch/` for the reason `./base-branch-health.ts` and
  * `./ci-no-fix-recovery.ts` do: it is not scheduled by a phase (ai/RULES.md §2).
@@ -119,6 +121,7 @@ import {
 } from '../triggers/review-dispatch-dedup.js';
 import { operatorHandoffDiagnosis } from '../worker/failure-diagnosis.js';
 import { hasCiNoFixReverdictRecovery } from './ci-no-fix-recovery.js';
+import { failureMateriallyChanged, failureSignatureOf } from './failure-signature.js';
 import { noteAdjudicatedCheckFailures } from './shared-check-failure.js';
 
 /**
@@ -772,62 +775,6 @@ async function readFailedAttempts(
 		});
 		return null;
 	}
-}
-
-/**
- * A failure signature (issue #1474): the **latest** attempt of each failing check
- * — of the checks in `failedChecks`, or of every check when it names none — and
- * the first step it failed in. `null` when no kept attempt reports a step at all
- * (`failedStep` omitted), which is how a provider without step data gives no
- * signature. Exported for tests.
- */
-export function failureSignatureOf(
-	attempts: readonly CheckAttemptRunner[],
-	failedChecks: readonly string[],
-): AdjudicatedFailureSignature | null {
-	const named =
-		failedChecks.length > 0
-			? attempts.filter((attempt) => failedChecks.includes(attempt.check))
-			: attempts;
-	const latest = new Map<string, CheckAttemptRunner>();
-	for (const attempt of named) {
-		const kept = latest.get(attempt.check);
-		// A later attempt wins; on a tie (two jobs of one name), a concrete step does.
-		if (
-			!kept ||
-			attempt.attempt > kept.attempt ||
-			(attempt.attempt === kept.attempt && typeof kept.failedStep !== 'string')
-		) {
-			latest.set(attempt.check, attempt);
-		}
-	}
-	const kept = [...latest.values()];
-	if (!kept.some((attempt) => attempt.failedStep !== undefined)) return null;
-	return kept.map(({ check, attempt, failedStep }) => ({
-		check,
-		attempt,
-		failedStep: failedStep ?? null,
-	}));
-}
-
-/**
- * Whether `latest` is a different failure from the `adjudicated` one (issue
- * #1474): some check's attempt is newer than the one the verdict was made on (or
- * the check was not failing then) and failed in a concrete step other than the
- * verdict's. The same step failing again is the same failure, and so is a re-run
- * in which no step failed (a lost runner says nothing new about the code).
- * Exported for tests.
- */
-export function failureMateriallyChanged(
-	adjudicated: AdjudicatedFailureSignature,
-	latest: AdjudicatedFailureSignature,
-): boolean {
-	return latest.some(({ check, attempt, failedStep }) => {
-		if (typeof failedStep !== 'string') return false;
-		const judged = adjudicated.find((entry) => entry.check === check);
-		if (!judged) return true;
-		return attempt > judged.attempt && failedStep !== judged.failedStep;
-	});
 }
 
 /**

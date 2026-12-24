@@ -121,6 +121,7 @@ describe('noteAdjudicatedCheckFailures', () => {
 		checkName: 'Verify',
 		openedAt: NOW,
 		reportedAt: null,
+		failureSignature: null,
 	};
 	let deps: {
 		[K in keyof SharedCheckFailureDeps]: ReturnType<typeof vi.fn> & SharedCheckFailureDeps[K];
@@ -231,6 +232,7 @@ describe('noteAdjudicatedCheckFailures', () => {
 			PROJECT.repo,
 			'Verify',
 			new Date(NOW.getTime() - SHARED_CHECK_EPISODE_MAX_AGE_MS),
+			null,
 		);
 		expect(deps.createFailedRun).toHaveBeenCalledTimes(1);
 		const run = deps.createFailedRun.mock.calls[0][0] as {
@@ -400,6 +402,142 @@ describe('noteAdjudicatedCheckFailures', () => {
 		expect(getPullRequest).not.toHaveBeenCalled();
 		expect(deps.openEpisode).not.toHaveBeenCalled();
 		expect(deps.createFailedRun).not.toHaveBeenCalled();
+	});
+
+	describe('failure signature (issue #1492)', () => {
+		const SIGNED: SharedCheckFailureEpisode = {
+			...EPISODE,
+			failureSignature: [{ check: 'Verify', attempt: 1, failedStep: 'Run unit tests' }],
+		};
+		const failingIn = (failedStep?: string | null, attempt = 1): CheckAttemptRunner[] => [
+			{
+				check: 'Verify',
+				attempt,
+				runner: 'r1',
+				...(failedStep === undefined ? {} : { failedStep }),
+			},
+			{ check: 'lint', attempt: 1, runner: 'r1', failedStep: 'Lint' },
+		];
+
+		it('stamps the opening head’s signature of the check on a new episode', async () => {
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run unit tests', 2));
+			await noteAdjudicatedCheckFailures(input(), deps);
+			expect(deps.openEpisode).toHaveBeenCalledWith(
+				PROJECT.id,
+				PROJECT.repo,
+				'Verify',
+				new Date(NOW.getTime() - SHARED_CHECK_EPISODE_MAX_AGE_MS),
+				[{ check: 'Verify', attempt: 2, failedStep: 'Run unit tests' }],
+			);
+		});
+
+		it('absorbs a head failing the same step, whatever its attempt', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([SIGNED]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run unit tests', 3));
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+			expect(describeFailedCheckAttempts).toHaveBeenCalledWith(PROJECT, 'h12');
+			expect(deps.recordCheckFailureObservations).toHaveBeenCalledWith(
+				expect.objectContaining({ prNumber: '12', headSha: 'h12' }),
+				['Verify'],
+			);
+		});
+
+		it('does not absorb or record a head failing a different step — it is judged per head', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([SIGNED]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run integration tests', 1));
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect(shared.size).toBe(0);
+			expect(deps.recordCheckFailureObservations).not.toHaveBeenCalled();
+			expect(deps.listRecentCheckFailureObservations).not.toHaveBeenCalled();
+			expect(deps.openEpisode).not.toHaveBeenCalled();
+			expect(deps.createFailedRun).not.toHaveBeenCalled();
+			expect(logger.info).toHaveBeenCalledWith(
+				'shared check failure: this head fails the check differently — judging it per head',
+				expect.objectContaining({
+					prNumber: '12',
+					check: 'Verify',
+					headFailure: [{ check: 'Verify', attempt: 1, failedStep: 'Run integration tests' }],
+				}),
+			);
+		});
+
+		it('keeps judging the head’s other checks when only one fails differently', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([SIGNED]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run integration tests'));
+			deps.listRecentCheckFailureObservations.mockResolvedValue([
+				observation('12', 'h12', 0, 'lint'),
+				observation('11', 'h11', 0, 'lint'),
+			]);
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12', failedChecks: ['Verify', 'lint'] }),
+				deps,
+			);
+			expect([...shared]).toEqual(['lint']);
+			expect(deps.recordCheckFailureObservations).toHaveBeenCalledWith(
+				expect.objectContaining({ prNumber: '12' }),
+				['lint'],
+			);
+			expect(deps.openEpisode).toHaveBeenCalledWith(
+				PROJECT.id,
+				PROJECT.repo,
+				'lint',
+				expect.any(Date),
+				[{ check: 'lint', attempt: 1, failedStep: 'Lint' }],
+			);
+		});
+
+		it('absorbs a head failing a concrete step when the episode opened on a lost runner', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([
+				{ ...EPISODE, failureSignature: [{ check: 'Verify', attempt: 1, failedStep: null }] },
+			]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run unit tests', 1));
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+			expect(deps.recordCheckFailureObservations).toHaveBeenCalledWith(
+				expect.objectContaining({ prNumber: '12', headSha: 'h12' }),
+				['Verify'],
+			);
+		});
+
+		it('absorbs as before when the episode has no signature, without reading the head', async () => {
+			deps.findStandingEpisodes.mockResolvedValue([EPISODE]);
+			describeFailedCheckAttempts.mockResolvedValue(failingIn('Run integration tests'));
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+			expect(describeFailedCheckAttempts).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['reports no steps', async () => failingIn(undefined)],
+			['reports no failed step (a lost runner)', async () => failingIn(null, 2)],
+			[
+				'cannot be read',
+				async (): Promise<CheckAttemptRunner[]> => {
+					throw new Error('provider down');
+				},
+			],
+		])('absorbs as before when the head’s attempt %s', async (_name, read) => {
+			deps.findStandingEpisodes.mockResolvedValue([SIGNED]);
+			describeFailedCheckAttempts.mockImplementation(read);
+			const shared = await noteAdjudicatedCheckFailures(
+				input({ prNumber: '12', headSha: 'h12' }),
+				deps,
+			);
+			expect([...shared]).toEqual(['Verify']);
+		});
 	});
 
 	it('answers only the checks that are shared', async () => {
@@ -831,6 +969,7 @@ describe('resumeSharedCheckFailures', () => {
 			checkName: 'Verify',
 			openedAt: OPENED_AT,
 			reportedAt: OPENED_AT,
+			failureSignature: null,
 			baseHeadSha: 'base-1',
 			...overrides,
 		};

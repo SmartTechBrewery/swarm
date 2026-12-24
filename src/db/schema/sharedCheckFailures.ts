@@ -10,6 +10,7 @@ import {
 	uuid,
 } from 'drizzle-orm/pg-core';
 import { projects } from './projects.js';
+import type { AdjudicatedFailureSignature } from './reviewVerdicts.js';
 
 /**
  * One sighting of a check failing on an approved pull-request head whose red
@@ -110,6 +111,15 @@ export interface SharedCheckRepairAttempt {
  * and the approved-head policy can keep the repair's own pull request out of the
  * episode it repairs.
  *
+ * `failure_signature` is the failure the episode opened on (issue #1492): the
+ * #1474 signature — the check's latest attempt and its first failed step — of the
+ * head whose sighting opened it, written with the row. A head failing the same
+ * check in a different concrete step is not absorbed into the episode and is
+ * judged per head instead. `null` when the provider reported no steps, which
+ * keeps the absorption unconditional — and so does a signature whose step is
+ * `null` (the opening head's attempt was a lost runner): a lost runner on either
+ * side names no step to compare.
+ *
  * The bound on those repairs (issue #1490): `repair_attempts` counts the repair
  * cards filed for the episode (the first claim makes it 1), `repair_history` keeps
  * each attempt that failed and how, `repair_merged_at` is when the base-branch-health
@@ -142,6 +152,8 @@ export const sharedCheckFailureEpisodes = pgTable(
 		repairWorkItemId: text('repair_work_item_id'),
 		/** The task id the repair card's Implementation runs as, once filed. */
 		repairTaskId: text('repair_task_id'),
+		/** The #1474 failure signature of the check on the head that opened it (issue #1492). */
+		failureSignature: jsonb('failure_signature').$type<AdjudicatedFailureSignature>(),
 		/** How many repair cards were filed for the episode (issue #1490). */
 		repairAttempts: integer('repair_attempts').notNull().default(0),
 		/** Each failed repair attempt, oldest first (issue #1490). */
