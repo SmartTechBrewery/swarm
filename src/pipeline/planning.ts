@@ -86,6 +86,7 @@ import {
 	acquireResumableWorktree,
 	cleanupUnlessPreserved,
 	sessionRunArgs,
+	shouldPreserveForLoginRetry,
 	shouldPreserveForResume,
 } from '@/pipeline/resume.js';
 import { resolveSplitNaming } from '@/pipeline/split-naming.js';
@@ -2683,7 +2684,10 @@ export async function runPlanningPhase(
 				`Planning agent (${cli}) exited with code ${agent.exitCode}`,
 				` for task '${taskId}'`,
 			);
-			preserveForResume = shouldPreserveForResume(error);
+			// A session this attempt re-entered stays for the retry a logged-out CLI's
+			// failure carries (issue #1502).
+			preserveForResume =
+				shouldPreserveForResume(error) || shouldPreserveForLoginRetry(error, resumed);
 			throw error;
 		}
 

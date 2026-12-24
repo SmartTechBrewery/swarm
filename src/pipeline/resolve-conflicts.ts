@@ -744,6 +744,7 @@ export async function runResolveConflictsPhase(
 				handle.path,
 				'resolve-conflicts',
 				resumed,
+				checkpoint !== undefined,
 			);
 			throw error;
 		}

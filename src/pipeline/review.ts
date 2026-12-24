@@ -92,6 +92,7 @@ import {
 	cleanupUnlessPreserved,
 	repairSessionId,
 	sessionRunArgs,
+	shouldPreserveForLoginRetry,
 	shouldPreserveForResume,
 } from '@/pipeline/resume.js';
 import { passLabel, renderReviewBody } from '@/pipeline/review-body.js';
@@ -911,7 +912,10 @@ export async function runReviewPhase(options: RunReviewPhaseOptions): Promise<Re
 				`Review agent (${cli}) exited with code ${agent.exitCode}`,
 				` for PR #${prNumber}`,
 			);
-			preserveForResume = shouldPreserveForResume(error);
+			// A session this attempt re-entered stays for the retry a logged-out CLI's
+			// failure carries (issue #1502).
+			preserveForResume =
+				shouldPreserveForResume(error) || shouldPreserveForLoginRetry(error, resumed);
 			throw error;
 		}
 

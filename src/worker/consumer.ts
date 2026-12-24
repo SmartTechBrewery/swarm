@@ -252,6 +252,7 @@ import {
 	resolveRequireAssignee,
 } from './assignee-requirement.js';
 import {
+	type AutomaticRetryAttemptCounter,
 	automaticRetryPolicyFor,
 	PRESERVED_WORK_RETRY_POLICY,
 	preservedWorkRetryPolicyFor,
@@ -510,11 +511,12 @@ export type JobOutcome =
 			workerIneligibilityReason?: DispatchIneligibilityReason;
 			/**
 			 * An automatic retry of a failure that used to be terminal (issue #1075,
-			 * `./automatic-retry-policy.ts`): the retry consumes the separate
-			 * {@link SwarmJob.automaticRetryAttempt} budget, leaving the rate-limit one
-			 * untouched, and `attempt` is read from that counter.
+			 * `./automatic-retry-policy.ts`), naming the job counter its registry entry
+			 * counts on: the retry consumes that kind's own budget, leaving the
+			 * rate-limit one and every other kind's untouched, and `attempt` is read from
+			 * that counter.
 			 */
-			automaticRetry?: boolean;
+			automaticRetry?: AutomaticRetryAttemptCounter;
 			/**
 			 * The one automatic retry of a run that failed terminally while holding
 			 * preserved work (issue #1257, {@link deferPreservedWorkRetry}), naming that
@@ -980,18 +982,24 @@ async function tryReleaseCheckpointFallbackCheckout(
 }
 
 /**
- * The continuation a deferral carries rather than re-derives (issue #1138): the lost
- * attempt's own, when its worker transport was lost while it was continuing preserved
- * work. `transport-lost` alone qualifies because the reap reports no exit, session or
- * checkpoint — nothing about the attempt can be re-derived, and the work it was
- * continuing is still on the machine that lost its transport. Every other deferrable
- * kind reports a result the existing tiers already judge.
+ * The continuation a deferral carries rather than re-derives (issue #1138): the
+ * stopped attempt's own, when it was continuing preserved work. Two kinds qualify.
+ * `transport-lost`, because the reap reports no exit, session or checkpoint —
+ * nothing about the attempt can be re-derived, and the work it was continuing is
+ * still on the machine that lost its transport. And `auth` (issue #1502), because a
+ * logged-out CLI did no work worth judging: the attempt's own result is no evidence
+ * of what its retry should adopt, while the checkout, checkpoint and session it was
+ * continuing are still on that machine (the phase keeps the checkout for exactly
+ * this, `shouldPreserveForLoginRetry`). Every other deferrable kind reports a result
+ * the existing tiers already judge.
  */
 function carriedContinuationFor(
 	failure: DeferrableFailure,
 	job: SwarmJob,
 ): PreservedContinuationKind | undefined {
-	return failure.kind === 'transport-lost' ? preservedContinuationKind(job) : undefined;
+	return failure.kind === 'transport-lost' || failure.kind === 'auth'
+		? preservedContinuationKind(job)
+		: undefined;
 }
 
 /**
@@ -1126,7 +1134,7 @@ function deferAgentRunError(
 		pmPhaseStarted:
 			job.type === 'pm' && (trigger.phase === 'planning' || trigger.phase === 'implementation'),
 		failureKind: failure.kind,
-		automaticRetry: automatic || undefined,
+		automaticRetry: automatic,
 	};
 }
 
@@ -1143,10 +1151,11 @@ const CONTROL_PLANE_DELIVERY_SERVER_ERROR = /Control-plane delivery \S+ failed w
  * (issue #1257): a transient stop SWARM already defers, whose own budget has run out,
  * or a control-plane server error during delivery.
  *
- * Two deferrable kinds are left out on purpose. A lost transport is bounded by its own
- * registry entry, which already hands the operator a machine that keeps vanishing; and
- * a commit no eligible machine could obtain will not appear by waiting. Everything else
- * — an `auth` failure, a refused recovery, a gate refusal, an Implementation with
+ * Three deferrable kinds are left out on purpose. A lost transport is bounded by its
+ * own registry entry, which already hands the operator a machine that keeps vanishing;
+ * so is a logged-out CLI (issue #1502), whose retries already waited for the login and
+ * failed it again; and a commit no eligible machine could obtain will not appear by
+ * waiting. Everything else — a refused recovery, a gate refusal, an Implementation with
  * nothing to deliver, an ordinary error — is a failure the operator has to act on, and
  * stays theirs.
  */
@@ -1154,7 +1163,11 @@ function isTransientTerminalFailure(err: unknown, isDeferrable: boolean, error: 
 	if (isDeferrable) {
 		if (err instanceof CommitUnavailableError) return false;
 		if (!(err instanceof AgentRunError)) return true;
-		return err.failure.kind !== 'transport-lost' && err.failure.kind !== 'commit-unavailable';
+		return (
+			err.failure.kind !== 'transport-lost' &&
+			err.failure.kind !== 'commit-unavailable' &&
+			err.failure.kind !== 'auth'
+		);
 	}
 	// A federated worker's terminal failure arrives as `kind: 'error'`
 	// (`../router/dispatcher.ts`); every typed refusal is excluded by construction.
@@ -1339,26 +1352,27 @@ function automaticRetryNote(job: SwarmJob): string {
 
 /**
  * The retry budget a deferrable failure spends. A failure type retried automatically
- * (issue #1075) is bounded by its own registry entry, on its own counter, so earlier
- * rate-limit or timeout deferrals of the same run cannot have spent it; every other
- * kind shares the rate-limit counter, with capacity's shorter bound.
+ * (issue #1075) is bounded by its own registry entry, on the counter that entry names
+ * (`automatic`), so neither earlier rate-limit or timeout deferrals of the same run nor
+ * another automatic kind's retries can have spent it (PR #1507 review, F1); every
+ * other kind shares the rate-limit counter, with capacity's shorter bound.
  */
 function retryBudgetFor(
 	failure: DeferrableFailure,
 	job: SwarmJob,
-): { attempt: number; maxRetries: number; automatic: boolean } {
+): { attempt: number; maxRetries: number; automatic: AutomaticRetryAttemptCounter | undefined } {
 	const policy = automaticRetryPolicyFor(failure.kind);
 	if (policy) {
 		return {
-			attempt: job.automaticRetryAttempt ?? 0,
+			attempt: job[policy.attemptCounter] ?? 0,
 			maxRetries: policy.maxAttempts,
-			automatic: true,
+			automatic: policy.attemptCounter,
 		};
 	}
 	return {
 		attempt: job.rateLimitRetryAttempt ?? 0,
 		maxRetries: failure.kind === 'capacity' ? MAX_CAPACITY_RETRIES : MAX_RATE_LIMIT_RETRIES,
-		automatic: false,
+		automatic: undefined,
 	};
 }
 
@@ -1706,7 +1720,7 @@ function deferralAttempt(
 ): number {
 	if (outcome.dependencyRecheck) return next.dependencyRecheckAttempt ?? 0;
 	if (outcome.workerEligibilityRecheck) return next.workerEligibilityRecheckAttempt ?? 0;
-	if (outcome.automaticRetry) return next.automaticRetryAttempt ?? 0;
+	if (outcome.automaticRetry) return next[outcome.automaticRetry] ?? 0;
 	if (outcome.preservedWorkRetry) return next.preservedWorkRetryAttempt ?? 0;
 	return next.rateLimitRetryAttempt ?? 0;
 }
@@ -1734,8 +1748,11 @@ async function settleDispatchRetry(
 		// with a fresh session id.
 		checkpointed: outcome.checkpoint !== undefined,
 		resumeDelivery: outcome.resumeDelivery,
-		// A lost continuation (issue #1138) carries its attempt's own recovery intent.
+		// A lost continuation (issue #1138), or one a logged-out CLI stopped (issue
+		// #1502), carries its attempt's own recovery intent; only the first records the
+		// loss that bounds the retry's wait for its machine (issue #1141).
 		carriedContinuation: outcome.carriedContinuation !== undefined,
+		lostTransport: outcome.failureKind === 'transport-lost' || undefined,
 		pmPhaseStarted: outcome.pmPhaseStarted,
 		continuationDispatchClaimed: outcome.continuationDispatchClaimed,
 		dependencyRecheck: outcome.dependencyRecheck,
@@ -5354,9 +5371,11 @@ function phaseFailureKindOf(err: unknown): AgentFailureKind | undefined {
 
 /**
  * Whether an agent run's own failure is a transient one the run defers on. An `auth`
- * failure is deliberately absent (issue #343): the CLI is logged out, so retrying burns
- * the shared retry budget on a run only a human re-`/login` can unblock — it stays
- * terminal and its `(authentication failed)` headline tells the operator what to do.
+ * failure is one since issue #1502, through the automatic-retry registry below rather
+ * than this list: it spends its own small budget, never the shared rate-limit one, and
+ * its retry waits for the login in the dispatch gate (`cli-logged-out`), token-free,
+ * rather than on a timer. Once that budget is spent it fails terminally with its
+ * `(authentication failed)` headline, as it did before.
  */
 function isDeferrableAgentRunError(err: AgentRunError): boolean {
 	const { kind } = err.failure;
@@ -5378,8 +5397,8 @@ function isDeferrableAgentRunError(err: AgentRunError): boolean {
 		// never a protected checkout, which stays a terminal `BlockedRecoveryError`.
 		kind === 'worktree-exists' ||
 		// A failure type that used to be terminal and is now retried automatically after
-		// its own delay (issue #1075) — a lost worker transport, today.
-		// `deferAgentRunError` applies its own bound.
+		// its own delay (issue #1075) — a lost worker transport, and a logged-out agent
+		// CLI (issue #1502). `deferAgentRunError` applies its own bound.
 		automaticRetryPolicyFor(kind) !== undefined ||
 		// A timeout resumes only when the run was genuinely interrupted: it carries an
 		// agent result whose exit was non-zero/null (the phase threw and preserved its
@@ -5657,8 +5676,9 @@ async function handlePhaseFailure(
 		taskId: trigger.taskId,
 		error: terminalError,
 		failureDiagnosis,
-		// A lost continuation whose retry budget ran out (issue #1141) is still a
-		// continuation of preserved work, so the settle keeps what continues it.
+		// A lost continuation whose retry budget ran out (issue #1141) — or one a
+		// logged-out CLI kept stopping (issue #1502) — is still a continuation of
+		// preserved work, so the settle keeps what continues it.
 		carriedContinuation:
 			isDeferrable && err instanceof AgentRunError
 				? carriedContinuationFor(err.failure, job)

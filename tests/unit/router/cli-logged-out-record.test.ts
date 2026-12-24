@@ -85,6 +85,23 @@ describe('recordReportedCliLoggedOut (issue #1500)', () => {
 		expect(warnings[0]?.[1]).toMatchObject({ worker: 'mbp-2', workerId: 'w-1', cli: 'claude' });
 	});
 
+	// Issue #1502: the worker now defers an auth failure, so the frame it sends is
+	// `deferred` with the headline as its `reason` — step 1 of the outage sequence.
+	it('records the pair from the deferred auth frame a worker now sends', async () => {
+		await recordReportedCliLoggedOut(
+			frame({ status: 'deferred', failureKind: 'auth', reason: AUTH_ERROR, retryDelayMs: 300_000 }),
+			SELECTION,
+		);
+
+		expect(recordWorkerCliLoggedOut).toHaveBeenCalledWith({
+			workerId: 'w-1',
+			cli: 'claude',
+			observedAt: NOW,
+			detail: AUTH_ERROR,
+			dispatchId: DISPATCH,
+		});
+	});
+
 	// One warn per outage: a refresh of a live record is not news.
 	it('refreshes a live record without a second warn', async () => {
 		recordWorkerCliLoggedOut.mockResolvedValue({ created: false });

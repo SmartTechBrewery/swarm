@@ -142,6 +142,17 @@ describe('queuedWaitReasonLabel', () => {
 		);
 	});
 
+	// Issue #1502: the automatic retry after the run's agent CLI was logged out — a short
+	// timed wait before the gate, distinct from the gate's own wait for the login.
+	it('names the logged-out CLI for an automatic login retry', () => {
+		expect(queuedWaitReasonLabel('cli-login-retry')).toBe(
+			'retrying after the agent CLI was logged out',
+		);
+		expect(queuedWaitReasonLabel('cli-login-retry')).not.toBe(
+			queuedWaitReasonLabel('worker-cli-logged-out'),
+		);
+	});
+
 	// Issue #1274: a retry after the SCM/PM provider answered with a server error — the
 	// Queue names the provider's outage so it does not read as SWARM's own fault.
 	it('names the provider outage for a provider-unavailable retry', () => {

@@ -185,6 +185,7 @@ export const queuedWaitReasonSchema = z.enum([
 	'commit-unavailable',
 	'provider-unavailable',
 	'transport-lost',
+	'cli-login-retry',
 	'late-result',
 	'preserved-work-retry',
 	'recheck',

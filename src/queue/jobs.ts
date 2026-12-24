@@ -302,14 +302,25 @@ const jobBase = z.object({
 	 */
 	rateLimitRetryAttempt: z.number().int().nonnegative().optional(),
 	/**
-	 * How many automatic retries this job has already had for a failure type in the
-	 * automatic-retry registry (issue #1075, `src/worker/automatic-retry-policy.ts`) —
-	 * a failure that used to be terminal, such as a lost worker transport. Its own
-	 * counter rather than {@link rateLimitRetryAttempt}, so earlier rate-limit or
-	 * timeout deferrals cannot spend this budget and a lost transport does not spend
-	 * theirs. Absent on a fresh webhook; zeroed by a manual Retry now or Reset.
+	 * How many automatic retries this job has already had after a **lost worker
+	 * transport** — the `transport-lost` entry of the automatic-retry registry (issue
+	 * #1075, `src/worker/automatic-retry-policy.ts`), which names this field as its
+	 * counter. Its own counter rather than {@link rateLimitRetryAttempt}, so earlier
+	 * rate-limit or timeout deferrals cannot spend this budget and a lost transport
+	 * does not spend theirs; and not shared with another registry kind's either
+	 * ({@link authRetryAttempt}). The name predates the registry's second entry and is
+	 * kept so payloads already in flight keep their budget. Absent on a fresh webhook;
+	 * zeroed by a manual Retry now or Reset.
 	 */
 	automaticRetryAttempt: z.number().int().nonnegative().optional(),
+	/**
+	 * How many automatic retries this job has already had after its agent CLI reported
+	 * it was **not logged in** — the `auth` entry of the automatic-retry registry
+	 * (issue #1502). Its own counter rather than {@link automaticRetryAttempt}, so a
+	 * run that both lost its transport and hit a logged-out CLI gets each kind's full
+	 * budget. Absent on a fresh webhook; zeroed by a manual Retry now or Reset.
+	 */
+	authRetryAttempt: z.number().int().nonnegative().optional(),
 	/**
 	 * How many automatic retries this job has already had after failing terminally
 	 * while holding preserved work (issue #1257, `PRESERVED_WORK_RETRY_POLICY` in

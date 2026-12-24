@@ -120,6 +120,14 @@ export type DispatchWaitReason =
 	 */
 	| 'transport-lost'
 	/**
+	 * The attempt's agent CLI reported it is not logged in, so the run is retried
+	 * automatically after the delay `../../worker/automatic-retry-policy.ts` declares
+	 * (issue #1502) instead of failing. A short timed wait: the real wait for the login
+	 * happens in the dispatch gate once it is due (`worker-cli-logged-out`), which
+	 * routes the retry to another eligible machine or holds it for the logged-out one.
+	 */
+	| 'cli-login-retry'
+	/**
 	 * The `transport-lost` retry's orphaned attempt came back and reported a late
 	 * success while the retry was still waiting (issue #1076), so the dispatch was
 	 * made due at once carrying that result, and runs only to settle the run with it.

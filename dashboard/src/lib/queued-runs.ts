@@ -70,6 +70,10 @@ const QUEUED_WAIT_REASON_LABELS: Record<QueuedWaitReason, string> = {
 	// An automatic retry (issue #1075): the run's worker dropped off and never came
 	// back, so it is retried after its failure type's delay, preferably elsewhere.
 	'transport-lost': "retrying after the worker's connection was lost",
+	// The other automatic retry (issue #1502): the run's agent CLI was logged out. It
+	// goes back through the dispatch gate, which sends it to another machine or holds
+	// it for the login — then reading "waiting for a CLI login".
+	'cli-login-retry': 'retrying after the agent CLI was logged out',
 	// The lost worker came back and reported a late success before that retry was
 	// due (issue #1076): the run is being settled with it, not run again.
 	'late-result': 'settling with the late result of the lost worker',

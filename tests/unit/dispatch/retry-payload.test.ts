@@ -115,12 +115,47 @@ describe('deriveRetryJobPayload', () => {
 	it('spends the automatic-retry budget, not the rate-limit one, for an automatic retry (issue #1075)', () => {
 		const next = deriveRetryJobPayload(
 			createMockScmWebhookJob({ automaticRetryAttempt: 1, rateLimitRetryAttempt: 3 }),
-			{ phase: 'review', runId: 'run-1', resumable: false, automaticRetry: true },
+			{
+				phase: 'review',
+				runId: 'run-1',
+				resumable: false,
+				automaticRetry: 'automaticRetryAttempt',
+			},
 		);
 
 		expect(next.automaticRetryAttempt).toBe(2);
 		expect(next.rateLimitRetryAttempt).toBe(3);
 		expect(next.runId).toBe('run-1');
+	});
+
+	// PR #1507 review, F1: each registry kind counts on its own counter, so a run that
+	// both lost its transport and hit a logged-out CLI gets each kind's full budget.
+	it("spends only its own kind's automatic-retry counter", () => {
+		const job = createMockScmWebhookJob({
+			automaticRetryAttempt: 2,
+			authRetryAttempt: 1,
+			rateLimitRetryAttempt: 3,
+		});
+
+		const afterAuth = deriveRetryJobPayload(job, {
+			phase: 'review',
+			runId: 'run-1',
+			resumable: false,
+			automaticRetry: 'authRetryAttempt',
+		});
+		expect(afterAuth.authRetryAttempt).toBe(2);
+		expect(afterAuth.automaticRetryAttempt).toBe(2);
+		expect(afterAuth.rateLimitRetryAttempt).toBe(3);
+
+		const afterLoss = deriveRetryJobPayload(job, {
+			phase: 'review',
+			runId: 'run-1',
+			resumable: false,
+			automaticRetry: 'automaticRetryAttempt',
+		});
+		expect(afterLoss.automaticRetryAttempt).toBe(3);
+		expect(afterLoss.authRetryAttempt).toBe(1);
+		expect(afterLoss.rateLimitRetryAttempt).toBe(3);
 	});
 
 	it('spends only its own budget for a preserved-work retry (issue #1257)', () => {
@@ -451,7 +486,7 @@ describe('deriveRetryJobPayload', () => {
 			phase: 'implementation' as const,
 			runId: 'run-1',
 			resumable: false,
-			automaticRetry: true,
+			automaticRetry: 'automaticRetryAttempt' as const,
 			carriedContinuation: true,
 		};
 
@@ -520,11 +555,31 @@ describe('deriveRetryJobPayload', () => {
 					recoveryMode: 'checkpoint',
 					preservedWorkerLostTransportAt: '2026-01-01T00:00:00.000Z',
 				}),
-				intent,
+				{ ...intent, lostTransport: true },
 			);
 
 			expect(Date.parse(next.preservedWorkerLostTransportAt ?? '')).toBeGreaterThanOrEqual(before);
 			expect(next.recoveryMode).toBe('checkpoint');
+		});
+
+		// Issue #1502: a logged-out CLI's attempt reached its machine and ran there, so its
+		// carried retry is pinned to that machine without the lost-transport bound — the
+		// wait for the login is the gate's unbounded one — and an earlier loss's instant
+		// must not bound it either.
+		it('records no loss for a continuation carried past a logged-out CLI', () => {
+			const next = deriveRetryJobPayload(
+				createMockPmWebhookJob({
+					recoveryMode: 'checkpoint',
+					preservedWorkerLostTransportAt: '2026-01-01T00:00:00.000Z',
+				}),
+				{ ...intent, automaticRetry: 'authRetryAttempt' },
+			);
+
+			expect(next.preservedWorkerLostTransportAt).toBeUndefined();
+			expect(next.recoveryMode).toBe('checkpoint');
+			expect(next.authRetryAttempt).toBe(1);
+			expect(next.automaticRetryAttempt).toBeUndefined();
+			expect(jobContinuesPreservedCheckout(next)).toBe(true);
 		});
 
 		it("never carries a one-shot 'discard'", () => {
@@ -672,12 +727,17 @@ describe('reconstructRetryJob', () => {
 
 	it('zeroes the automatic-retry budget, so a manual retry gets a fresh one (issue #1075)', () => {
 		const job = reconstructRetryJob(
-			createMockScmWebhookJob({ automaticRetryAttempt: 2, rateLimitRetryAttempt: 5 }),
+			createMockScmWebhookJob({
+				automaticRetryAttempt: 2,
+				authRetryAttempt: 3,
+				rateLimitRetryAttempt: 5,
+			}),
 			'run-1',
 			'review',
 		);
 
 		expect(job.automaticRetryAttempt).toBe(0);
+		expect(job.authRetryAttempt).toBe(0);
 		expect(job.rateLimitRetryAttempt).toBe(0);
 	});
 
@@ -828,6 +888,7 @@ describe('reconstructResetJob', () => {
 			createMockScmWebhookJob({
 				rateLimitRetryAttempt: 4,
 				automaticRetryAttempt: 2,
+				authRetryAttempt: 3,
 				preservedWorkRetryAttempt: 1,
 			}),
 			'run-4',
@@ -837,6 +898,7 @@ describe('reconstructResetJob', () => {
 		expect(job.runId).toBe('run-4');
 		expect(job.rateLimitRetryAttempt).toBe(0);
 		expect(job.automaticRetryAttempt).toBe(0);
+		expect(job.authRetryAttempt).toBe(0);
 		expect(job.preservedWorkRetryAttempt).toBe(0);
 	});
 

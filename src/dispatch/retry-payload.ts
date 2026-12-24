@@ -28,6 +28,7 @@ import {
 	stripRecoveryIntent,
 } from '../queue/jobs.js';
 import type { TriggerPhase } from '../triggers/types.js';
+import type { AutomaticRetryAttemptCounter } from '../worker/automatic-retry-policy.js';
 
 /** The slice of a `phase-deferred` outcome the payload derivation needs. */
 export interface DeferredRetryIntent {
@@ -77,11 +78,12 @@ export interface DeferredRetryIntent {
 	workerEligibilityRecheck?: boolean;
 	/**
 	 * This is an automatic retry of a failure that used to be terminal (issue #1075,
-	 * `../worker/automatic-retry-policy.ts`): it consumes the separate
-	 * {@link SwarmJob.automaticRetryAttempt} budget and leaves the rate-limit one
-	 * untouched.
+	 * `../worker/automatic-retry-policy.ts`), naming the counter its registry entry
+	 * counts on: it consumes that kind's own budget — {@link SwarmJob.automaticRetryAttempt}
+	 * for a lost transport, {@link SwarmJob.authRetryAttempt} for a logged-out CLI —
+	 * and leaves the rate-limit one and every other kind's untouched.
 	 */
-	automaticRetry?: boolean;
+	automaticRetry?: AutomaticRetryAttemptCounter;
 	/**
 	 * This is the one automatic retry of a run that failed terminally while holding
 	 * preserved work (issue #1257, `PRESERVED_WORK_RETRY_POLICY`): it consumes the
@@ -112,6 +114,14 @@ export interface DeferredRetryIntent {
 	 * instead of re-derived, so the retry stays a continuation and stays pinned.
 	 */
 	carriedContinuation?: boolean;
+	/**
+	 * The stopped attempt's worker lost its transport (issue #1141). Read only with
+	 * {@link carriedContinuation}: it records the loss that bounds the retry's wait for
+	 * its pinned machine. A continuation carried for another reason — a logged-out CLI
+	 * (issue #1502), whose attempt reached its machine and ran there — records none,
+	 * and drops an earlier loss's, since that machine evidently came back.
+	 */
+	lostTransport?: boolean;
 }
 
 /**
@@ -132,6 +142,7 @@ function attemptCounterPatch(
 	workerEligibilityRecheckAttempt?: number;
 	rateLimitRetryAttempt?: number;
 	automaticRetryAttempt?: number;
+	authRetryAttempt?: number;
 	preservedWorkRetryAttempt?: number;
 } {
 	if (intent.dependencyRecheck) {
@@ -141,7 +152,8 @@ function attemptCounterPatch(
 		return { workerEligibilityRecheckAttempt: (job.workerEligibilityRecheckAttempt ?? 0) + 1 };
 	}
 	if (intent.automaticRetry) {
-		return { automaticRetryAttempt: (job.automaticRetryAttempt ?? 0) + 1 };
+		const counter = intent.automaticRetry;
+		return { [counter]: (job[counter] ?? 0) + 1 };
 	}
 	if (intent.preservedWorkRetry) {
 		return { preservedWorkRetryAttempt: (job.preservedWorkRetryAttempt ?? 0) + 1 };
@@ -230,6 +242,36 @@ function sessionPatch(
 	return { resumeSession: true, ...(resumeId ? { agentSessionId: resumeId } : {}) };
 }
 
+/**
+ * The payload of a **carried continuation**'s retry ({@link deriveRetryJobPayload},
+ * issue #1138): the stopped attempt's own recovery intent, a spent retry, and a
+ * re-decided session id — the same session for a session continuation, a fresh one to
+ * assign otherwise. Records the transport loss that bounds the retry's wait only when
+ * there was one (issue #1141, {@link DeferredRetryIntent.lostTransport}).
+ */
+function carriedContinuationPayload(parsed: SwarmJob, intent: DeferredRetryIntent): SwarmJob {
+	const {
+		// Re-recorded only by a dependency wait, which never carries a continuation.
+		dependencyBlockers: _priorBlockers,
+		recoveryMode: carriedMode,
+		preservedWorkerLostTransportAt: _priorLoss,
+		...rest
+	} = parsed;
+	return {
+		...rest,
+		...(intent.lostTransport ? { preservedWorkerLostTransportAt: new Date().toISOString() } : {}),
+		// The one-shot `'discard'` (issue #592) is never carried, on any branch.
+		...(carriedMode && carriedMode !== 'discard' ? { recoveryMode: carriedMode } : {}),
+		...attemptCounterPatch(parsed, intent),
+		...(intent.runId ? { runId: intent.runId } : {}),
+		...pmIntentPatch(parsed, intent, parsed.resumePmPhase),
+		...(parsed.resumeSession === true || carriedMode === 'resume'
+			? {}
+			: { agentSessionId: randomUUID() }),
+		...(intent.continuationDispatchClaimed ? { continuationDispatchClaimed: true } : {}),
+	};
+}
+
 export function deriveRetryJobPayload(parsed: SwarmJob, intent: DeferredRetryIntent): SwarmJob {
 	// The blockers a dependency wait names (issue #1087) describe the deferral that
 	// recorded them, so they are dropped here and re-recorded only when this deferral
@@ -264,25 +306,15 @@ export function deriveRetryJobPayload(parsed: SwarmJob, intent: DeferredRetryInt
 	// kind *assigns* one — and the lost attempt may already have opened a session under
 	// the id it was assigned, which `claude` refuses to assign twice.
 	//
-	// It also records *when* the machine was lost (issue #1141): the retry's wait for
-	// that machine is the bounded one, measured from this loss — a new loss starts a
-	// new window rather than inheriting an earlier one's.
-	if (intent.carriedContinuation) {
-		const { recoveryMode: carriedMode, ...rest } = carried;
-		return {
-			...rest,
-			preservedWorkerLostTransportAt: new Date().toISOString(),
-			// The one-shot `'discard'` (issue #592) is never carried, on any branch.
-			...(carriedMode && carriedMode !== 'discard' ? { recoveryMode: carriedMode } : {}),
-			...attemptCounterPatch(parsed, intent),
-			...(intent.runId ? { runId: intent.runId } : {}),
-			...pmIntentPatch(parsed, intent, parsed.resumePmPhase),
-			...(parsed.resumeSession === true || carriedMode === 'resume'
-				? {}
-				: { agentSessionId: randomUUID() }),
-			...(intent.continuationDispatchClaimed ? { continuationDispatchClaimed: true } : {}),
-		};
-	}
+	// A lost transport also records *when* the machine was lost (issue #1141): the
+	// retry's wait for that machine is the bounded one, measured from this loss — a new
+	// loss starts a new window rather than inheriting an earlier one's. A continuation
+	// carried past a logged-out CLI (issue #1502) records none: its wait for the login
+	// is the gate's unbounded one.
+	//
+	// The same carry serves that logged-out CLI: its attempt did no work worth judging,
+	// so the continuation it was attempting is, again, the only evidence there is.
+	if (intent.carriedContinuation) return carriedContinuationPayload(parsed, intent);
 	const {
 		resumePmPhase,
 		resumeSession: _resumeSession,
@@ -413,6 +445,7 @@ export function reconstructRetryJob(
 	job.runId = runId;
 	job.rateLimitRetryAttempt = 0;
 	job.automaticRetryAttempt = 0;
+	job.authRetryAttempt = 0;
 	job.preservedWorkRetryAttempt = 0;
 	job.workerEligibilityRecheckAttempt = 0;
 	// The stored payload may be the one an attempt ran with after the machine it was
@@ -497,6 +530,7 @@ export function reconstructResetJob(
 	job.runId = runId;
 	job.rateLimitRetryAttempt = 0;
 	job.automaticRetryAttempt = 0;
+	job.authRetryAttempt = 0;
 	job.preservedWorkRetryAttempt = 0;
 	delete job.adoptedResult;
 	if (job.type === 'pm' && (phase === 'planning' || phase === 'implementation')) {
