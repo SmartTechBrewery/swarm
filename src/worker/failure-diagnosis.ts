@@ -21,6 +21,7 @@ export const FailureDiagnosisKindSchema = z.enum([
 	'approved-head-needs-operator',
 	'ci-fix-attempts-exhausted',
 	'shared-check-failure',
+	'shared-check-repair-exhausted',
 ]);
 
 export type FailureDiagnosisKind = z.infer<typeof FailureDiagnosisKindSchema>;
@@ -62,7 +63,9 @@ export type KnownFailureCondition = Exclude<
  * and the Respond-to-CI fix-attempt cap (`recordAbandonedCiFix`,
  * `src/triggers/handlers/review.ts`), and the one report of a check failing on
  * several approved pull requests at once (issue #1464,
- * `src/dispatch/shared-check-failure.ts`). Such a run is `failed` only so it is
+ * `src/dispatch/shared-check-failure.ts`), and the one report that SWARM's
+ * base-branch repairs of such an episode ran out (issue #1490,
+ * `src/dispatch/shared-check-repair-attempts.ts`). Such a run is `failed` only so it is
  * visible; Resolve problem never attempts it, and every one of its sweep legs
  * reads this set rather than the run's error text.
  */
@@ -70,6 +73,7 @@ export const OPERATOR_HANDOFF_DIAGNOSIS_KINDS = [
 	'approved-head-needs-operator',
 	'ci-fix-attempts-exhausted',
 	'shared-check-failure',
+	'shared-check-repair-exhausted',
 ] as const satisfies readonly FailureDiagnosisKind[];
 
 export type OperatorHandoffDiagnosisKind = (typeof OPERATOR_HANDOFF_DIAGNOSIS_KINDS)[number];
@@ -264,6 +268,12 @@ export type OperatorHandoffDiagnosisInput =
 			prNumbers: string[];
 			/** The episode the report belongs to (issue #1493). */
 			episodeId?: string;
+	  }
+	| {
+			kind: 'shared-check-repair-exhausted';
+			check: string;
+			/** How many repair attempts SWARM made and saw fail. */
+			attempts: number;
 	  };
 
 /**
@@ -292,6 +302,14 @@ export function operatorHandoffDiagnosis(input: OperatorHandoffDiagnosisInput): 
 			),
 			...(input.episodeId ? { episodeId: input.episodeId } : {}),
 		};
+	}
+	if (input.kind === 'shared-check-repair-exhausted') {
+		return diagnosis(
+			input.kind,
+			'SWARM could not repair a failing check',
+			`Check ${input.check} fails on several approved pull requests, SWARM's CI agent blamed the base branch, and all ${input.attempts} repair attempts SWARM made failed to clear it. SWARM will not file another repair for this failure.`,
+			'Fix the check on the base branch by hand — each attempt and how it ended is listed in the error below. SWARM resumes the affected pull requests once the base branch advances and is not red.',
+		);
 	}
 	return diagnosis(
 		input.kind,

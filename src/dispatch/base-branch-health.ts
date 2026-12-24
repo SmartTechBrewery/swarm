@@ -19,7 +19,10 @@
  * borrowed: each pass hands the base head it read to the shared check failure's
  * resume (issue #1471, `resumeSharedCheckFailures`), which resolves an episode
  * the base has moved past and resumes the merges it stopped — a pass with no
- * standing episode costs it one database read and no provider read.
+ * standing episode costs it one database read and no provider read. So does the
+ * follow-up of an episode's base-branch repair (issue #1490,
+ * `followUpSharedCheckRepairs`): one database read, plus one pull-request read per
+ * active repair that delivered one.
  *
  * **The report, when the base is red.** Two things, both deliberate:
  *
@@ -58,6 +61,7 @@ import type { AggregateCheckStatus, SCMProvider } from '../scm/types.js';
 import { decideAggregateCheckOutcome } from '../triggers/handlers/aggregate-check-decision.js';
 import { resumeMergeAutomationAfterBaseAdvance } from '../worker/merge-automation.js';
 import { resumeSharedCheckFailures } from './shared-check-failure.js';
+import { followUpSharedCheckRepairs } from './shared-check-repair-attempts.js';
 
 /**
  * How often the sweep runs.
@@ -302,6 +306,18 @@ async function sweepRepository(project: ProjectConfig): Promise<void> {
 		});
 	} catch (err) {
 		logger.warn('base branch health: the shared check failure resume failed — continuing', {
+			...context,
+			error: describeError(err),
+		});
+	}
+	// Then each standing episode's active base-branch repair is followed up: a
+	// failed attempt is retried while attempts remain, and reported once when they
+	// run out (issue #1490). After the resume, so an episode it just resolved is
+	// no longer read. Guarded for the same reason.
+	try {
+		await followUpSharedCheckRepairs({ project, scm: provider, baseHeadSha: health.headSha });
+	} catch (err) {
+		logger.warn('base branch health: the shared check repair follow-up failed — continuing', {
 			...context,
 			error: describeError(err),
 		});

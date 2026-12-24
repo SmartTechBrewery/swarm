@@ -76,6 +76,7 @@ export const failureDiagnosisSchema = z.object({
 		'approved-head-needs-operator',
 		'ci-fix-attempts-exhausted',
 		'shared-check-failure',
+		'shared-check-repair-exhausted',
 	]),
 	title: z.string(),
 	message: z.string(),

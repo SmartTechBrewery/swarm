@@ -288,11 +288,26 @@ describe('operator hand-off diagnoses (issue #1462)', () => {
 		expect(FailureDiagnosisSchema.parse(diagnosis).episodeId).toBe('episode-1');
 	});
 
-	it('marks only the three hand-off kinds as hand-offs', () => {
+	it('names the check and how many repairs failed when they run out (issue #1490)', () => {
+		const diagnosis = operatorHandoffDiagnosis({
+			kind: 'shared-check-repair-exhausted',
+			check: 'Verify',
+			attempts: 2,
+		});
+
+		expect(diagnosis.kind).toBe('shared-check-repair-exhausted');
+		expect(diagnosis.title).toBe('SWARM could not repair a failing check');
+		expect(diagnosis.message).toContain('Check Verify');
+		expect(diagnosis.message).toContain('all 2 repair attempts');
+		expect(diagnosis.recovery).toContain('Fix the check on the base branch by hand');
+	});
+
+	it('marks only the four hand-off kinds as hand-offs', () => {
 		expect([...OPERATOR_HANDOFF_DIAGNOSIS_KINDS]).toEqual([
 			'approved-head-needs-operator',
 			'ci-fix-attempts-exhausted',
 			'shared-check-failure',
+			'shared-check-repair-exhausted',
 		]);
 		for (const kind of OPERATOR_HANDOFF_DIAGNOSIS_KINDS) {
 			expect(isOperatorHandoffDiagnosis(kind)).toBe(true);
