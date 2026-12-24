@@ -103,6 +103,11 @@ const QUEUED_WAIT_REASON_LABELS: Record<QueuedWaitReason, string> = {
 	// the wait ends when the first allowance refills. Which machine is cooling on which
 	// CLI is the Workers screen's to say.
 	'worker-rate-limited': 'waiting for a usage limit to reset',
+	// The gate's login wait (issue #1500): the machines are capable, but the CLI on
+	// each one that could run the phase reported it is logged out. Names the *login*,
+	// because that is what ends the wait; which machine and which CLI is the run's own
+	// text, since the dispatch's refusal message names both.
+	'worker-cli-logged-out': 'waiting for a CLI login',
 	// Resolve problem's owner-privilege rule (issue #1419): a free worker owned by a
 	// member does not end this wait, so the label names whose worker it needs. Which
 	// machine it waits for, when it waits for a busy one, is the run's own text.

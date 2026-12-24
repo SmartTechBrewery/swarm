@@ -74,7 +74,9 @@ export const dispatches = pgTable(
 		 * `mergeability` (the provider has not computed it yet), `read-failed` (a
 		 * re-check retrying a read that never answered), `worker-eligibility`,
 		 * `worker-authorization`, `worker-rate-limited` (every candidate machine has
-		 * hit its usage limit on this phase's CLIs — issue #988), `admin-worker`
+		 * hit its usage limit on this phase's CLIs — issue #988),
+		 * `worker-cli-logged-out` (every candidate machine's CLI for this phase reported
+		 * it is logged out — issue #1500), `admin-worker`
 		 * (Resolve problem waiting for a worker owned by a project or installation
 		 * administrator — issue #1419),
 		 * `preserved-worker`, `task-in-flight` (a later phase

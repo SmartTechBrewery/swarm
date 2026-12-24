@@ -114,6 +114,15 @@ describe('queuedWaitReasonLabel', () => {
 		);
 	});
 
+	// Issue #1500: the machines are capable, but each one's CLI for this phase is
+	// logged out — so the copy names the login, which is what ends the wait.
+	it('names the CLI login for a logged-out fleet', () => {
+		expect(queuedWaitReasonLabel('worker-cli-logged-out')).toBe('waiting for a CLI login');
+		expect(queuedWaitReasonLabel('worker-cli-logged-out')).not.toBe(
+			queuedWaitReasonLabel('worker-eligibility'),
+		);
+	});
+
 	// Issue #1419: Resolve problem waits for an administrator's worker, which a free
 	// member-owned machine does not end — so it must not read as "no worker free".
 	it('names whose worker Resolve problem is waiting for', () => {

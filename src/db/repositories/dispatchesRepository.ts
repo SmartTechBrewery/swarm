@@ -214,6 +214,19 @@ export type DispatchWaitReason =
 	 */
 	| 'worker-rate-limited'
 	/**
+	 * The same gate refused because every candidate machine that could run the
+	 * phase has its CLI **logged out** (issue #1500, `cli-logged-out`): a real run
+	 * there reported the CLI is not authenticated. Split out of `worker-eligibility`
+	 * so the Queue says the wait is for a login, not for a capable machine — the
+	 * fleet is enrolled and capable, a human just has to log that CLI in on that host.
+	 *
+	 * **Unbounded**, like `preserved-worker`: the re-checks are token-free, the
+	 * refusal message names the machine and the CLI and what ends the wait, and the
+	 * work must wait for the login rather than fail. Promoted like an availability
+	 * wait, since another machine connecting — or the record's release — clears it.
+	 */
+	| 'worker-cli-logged-out'
+	/**
 	 * The same gate refused a **Resolve problem** dispatch on its owner-privilege
 	 * rule (issue #1419): no permitted worker is owned by a project administrator of
 	 * the project or an installation administrator, or the installation-admin-owned
@@ -2331,7 +2344,8 @@ export async function listRunnableDispatchesForPool(
  *
  * `admin-worker` (issue #1419) is present on the same reasoning: it too is an
  * aggregate over the project's workers, and a qualifying machine enrolling,
- * connecting or freeing a slot is what clears it.
+ * connecting or freeing a slot is what clears it. So is `worker-cli-logged-out`
+ * (issue #1500): a machine whose CLI is logged in connecting is what clears it.
  *
  * **Both readers must derive from this one const.** The candidate listing
  * ({@link listAvailabilityWaitsForWorker}) and the conditional re-date
@@ -2361,6 +2375,7 @@ export async function listRunnableDispatchesForPool(
 export const PROMOTABLE_AVAILABILITY_WAIT_REASONS = [
 	'worker-eligibility',
 	'worker-rate-limited',
+	'worker-cli-logged-out',
 	'admin-worker',
 	'preserved-worker',
 	'merge-queue',
@@ -2378,6 +2393,7 @@ export const PROMOTABLE_AVAILABILITY_WAIT_REASONS = [
 const ROUTABLE_ENROLLMENT_WAIT_REASONS = [
 	'worker-eligibility',
 	'worker-rate-limited',
+	'worker-cli-logged-out',
 	'admin-worker',
 ] as const satisfies readonly DispatchWaitReason[];
 
@@ -2386,7 +2402,8 @@ const ROUTABLE_ENROLLMENT_WAIT_REASONS = [
  * start (issue #610) — the candidate set for an early wake-up, keyed on the two
  * different things the waits are actually waiting for:
  *
- * - `worker-eligibility`, `worker-rate-limited` and `admin-worker` (issue #1419) —
+ * - `worker-eligibility`, `worker-rate-limited`, `worker-cli-logged-out` (issue
+ *   #1500) and `admin-worker` (issue #1419) —
  *   any dispatch in a project
  *   this worker is **routable** enrolled in (`isRoutable`: an active enrollment
  *   with its owner's sharing consent). Deliberately no narrower: the row records a

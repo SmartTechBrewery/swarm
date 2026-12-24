@@ -1478,6 +1478,11 @@ async function retainContinuationDispatchClaim(
  * the phase to run anywhere. A *structural* refusal from that machine still expires
  * normally — the gate only frames "busy/offline" this way.
  *
+ * **Nor has `cli-logged-out`** (issue #1500): every machine that could run the phase
+ * has its CLI logged out. Waiting costs no tokens, the refusal message names which
+ * machine needs which CLI logged in, and failing the run would turn a login a human
+ * restores in a minute into lost work — so it waits for the login without limit.
+ *
  * **…unless that machine lost its transport under the attempt this dispatch
  * re-attempts** (issue #1141, {@link WorkerIneligibleError.lostTransport}). It stays
  * the same `preserved-worker` wait, but bounded by the window
@@ -1499,7 +1504,11 @@ async function deferWorkerIneligible(
 	const attempt = job.workerEligibilityRecheckAttempt ?? 0;
 	const preservedWorkerWait = err.reason === 'preserved-worker-unavailable';
 	const lostTransport = isLostPreservedWorkerWait(err);
-	const unbounded = preservedWorkerWait && !lostTransport;
+	// A logged-out CLI (issue #1500) is the other unbounded wait: its re-checks are
+	// token-free, its message names the machine, the CLI and the login that ends it,
+	// and the work must wait for that login rather than fail on a budget.
+	const cliLoggedOutWait = err.reason === 'cli-logged-out';
+	const unbounded = (preservedWorkerWait && !lostTransport) || cliLoggedOutWait;
 	const exhausted = lostTransport
 		? Date.now() >= err.lostTransport.waitEndsAt.getTime()
 		: !unbounded && attempt >= MAX_ELIGIBILITY_RECHECKS;
@@ -1515,7 +1524,9 @@ async function deferWorkerIneligible(
 	logger.info(
 		preservedWorkerWait
 			? `Phase deferred - ${phaseLabel(trigger.phase)} — waiting for the machine holding its preserved checkout`
-			: `Phase deferred - ${phaseLabel(trigger.phase)} — waiting for an eligible worker`,
+			: cliLoggedOutWait
+				? `Phase deferred - ${phaseLabel(trigger.phase)} — waiting for a CLI login on a worker`
+				: `Phase deferred - ${phaseLabel(trigger.phase)} — waiting for an eligible worker`,
 		{
 			projectId,
 			phase: trigger.phase,
@@ -1673,6 +1684,10 @@ function deferralWaitReason(
 		// only the second is helped by looking at the fleet. The row is the only place
 		// that difference survives.
 		if (reason === 'cli-rate-limited') return 'worker-rate-limited';
+		// Likewise ahead of the split (issue #1500): a logged-out CLI is availability-
+		// shaped, but "waiting for a login on that machine" is not "waiting for a
+		// worker", and the Queue is where the operator learns which one it is.
+		if (reason === 'cli-logged-out') return 'worker-cli-logged-out';
 		// Resolve problem's owner-privilege rule (issue #1419): its own wait reason, so
 		// the Queue can say it waits for an administrator's worker, which a free
 		// member-owned machine does not end.

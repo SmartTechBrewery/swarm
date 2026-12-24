@@ -3730,6 +3730,7 @@ describe('processJob', () => {
 				repositories?: string[];
 				drainingSince?: Date | null;
 				rateLimitedClis?: Map<AgentCli, Date>;
+				loggedOutClis?: Set<AgentCli>;
 				lastDispatchedAt?: Date | null;
 			} = {},
 		): WorkerDispatchCandidate {
@@ -3772,6 +3773,8 @@ describe('processJob', () => {
 				availability: { connected: true, activeRuns: overrides.activeRuns ?? 0 },
 				// Cooling on nothing (issue #981) — the regression bar for every case here.
 				rateLimitedClis: overrides.rateLimitedClis ?? new Map(),
+				// Logged in everywhere (issue #1500), likewise.
+				loggedOutClis: overrides.loggedOutClis ?? new Set(),
 				ownerPrivilege: 'projectAdmin',
 			};
 		}
@@ -3896,6 +3899,40 @@ describe('processJob', () => {
 				workerEligibilityRecheckAttempt: 1,
 				rateLimitRetryAttempt: 3,
 			});
+		});
+
+		// Issue #1500. A logged-out CLI waits under its own reason, and without limit:
+		// the re-checks are token-free and the message names the login that ends it.
+		it('records a logged-out CLI as its own worker-cli-logged-out wait', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				candidate('w-1', { loggedOutClis: new Set(['claude']) }),
+			]);
+
+			const outcome = await processJob(
+				createMockPmWebhookJob(),
+				registryReturning(planningTrigger()),
+			);
+
+			expect(outcome).toMatchObject({ status: 'phase-deferred', workerEligibilityRecheck: true });
+			const [, input] = scheduleDispatchRetry.mock.calls[0] as [string, Record<string, unknown>];
+			expect(input.waitReason).toBe('worker-cli-logged-out');
+			expect(input.lastError).toContain("worker 'worker-w-1' (claude)");
+		});
+
+		it('keeps waiting on a logged-out CLI past the re-check budget', async () => {
+			listProjectDispatchCandidates.mockResolvedValue([
+				candidate('w-1', { loggedOutClis: new Set(['claude']) }),
+			]);
+
+			const outcome = await processJob(
+				createMockPmWebhookJob({ workerEligibilityRecheckAttempt: 1_000_000 }),
+				registryReturning(planningTrigger()),
+			);
+
+			expect(outcome).toMatchObject({ status: 'phase-deferred', workerEligibilityRecheck: true });
+			expect(addComment).not.toHaveBeenCalled();
+			const [, input] = scheduleDispatchRetry.mock.calls[0] as [string, Record<string, unknown>];
+			expect(input.waitReason).toBe('worker-cli-logged-out');
 		});
 
 		// The other half of the same split: every refusal that is *not* a cool-down must
@@ -11150,6 +11187,7 @@ describe('processJob', () => {
 					},
 					availability: { connected: true, activeRuns },
 					rateLimitedClis: new Map(),
+					loggedOutClis: new Set(),
 					ownerPrivilege,
 				}) as unknown as WorkerDispatchCandidate;
 			async function waitReasonFor(candidates: WorkerDispatchCandidate[]) {

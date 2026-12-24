@@ -107,6 +107,15 @@ vi.mock('@/db/repositories/workerCliRateLimitsRepository.js', () => ({
 	listActiveCliRateLimitsForWorker: async (workerId: string, asOf?: Date) =>
 		(await listActiveCliRateLimitsForWorkers([workerId], asOf)).get(workerId) ?? [],
 }));
+// The candidate listing's batched logged-out read (issue #1500) — every CLI is
+// logged in unless a case says so.
+const listActiveWorkerCliLoggedOut = vi.fn<
+	(workerIds: string[], asOf?: Date) => Promise<Map<string, Set<AgentCli>>>
+>(async () => new Map());
+vi.mock('@/db/repositories/workerCliLoginRequiredRepository.js', () => ({
+	listActiveWorkerCliLoggedOut: (...args: [string[], (Date | undefined)?]) =>
+		listActiveWorkerCliLoggedOut(...args),
+}));
 // Spread the real module and override the one export: `WorkerBuildSchema` beside it
 // is what `@/identity/worker.js` parses rows with, so a factory returning only the
 // stub would leave that import undefined.
@@ -1520,6 +1529,28 @@ describe('the project worker order (issue #750)', () => {
 		expect(candidates[0]?.rateLimitedClis.get('claude')).toEqual(resetAt);
 		// A machine with no record reads as an empty map, never `undefined`.
 		expect(candidates[1]?.rateLimitedClis.size).toBe(0);
+	});
+
+	// Issue #1500: the logged-out CLIs, read beside the cool-downs in one batched query.
+	it('listProjectDispatchCandidates carries each machine’s live logged-out CLIs', async () => {
+		listEnrollmentsForProject.mockResolvedValue([
+			makeEnrollment({ id: 'e1', workerId: WORKER_ID, orderIndex: 0 }),
+			makeEnrollment({ id: 'e2', workerId: SECOND_WORKER_ID, orderIndex: 1 }),
+		]);
+		getWorkerById.mockImplementation(async (id: string) => makeWorker({ id }));
+		getLiveSessionForWorker.mockResolvedValue(undefined);
+		listActiveWorkerCliLoggedOut.mockClear();
+		listActiveWorkerCliLoggedOut.mockResolvedValueOnce(
+			new Map([[WORKER_ID, new Set<AgentCli>(['claude'])]]),
+		);
+
+		const candidates = await listProjectDispatchCandidates('proj-a');
+
+		expect(listActiveWorkerCliLoggedOut).toHaveBeenCalledTimes(1);
+		expect(listActiveWorkerCliLoggedOut).toHaveBeenCalledWith([WORKER_ID, SECOND_WORKER_ID]);
+		expect([...(candidates[0]?.loggedOutClis ?? [])]).toEqual(['claude']);
+		// A machine with no record reads as an empty set, never `undefined`.
+		expect(candidates[1]?.loggedOutClis.size).toBe(0);
 	});
 
 	// Issue #1419: the owner's privilege on the project, which Resolve problem routes on.

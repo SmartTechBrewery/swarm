@@ -594,6 +594,19 @@ reset" rather than "waiting for an available worker", so it is distinguishable f
 fleet that is genuinely busy or unauthorized; nothing needs doing to either, and the
 work starts by itself once the first allowance returns.
 
+**When a machine's CLI is logged out.** A run that fails with `authentication failed`
+— the agent CLI itself reported it is not logged in, never an SCM or board token —
+takes *that CLI on that machine* out of rotation (issue #1500); the machine keeps
+taking work on its other CLIs, and the work goes to another eligible machine. The
+control plane logs one warning per outage, naming the worker and the CLI. When no
+other machine can take the work it waits, without limit and without spending tokens:
+the **Queue** reads "waiting for a CLI login", and the run's waiting message names
+each `worker '<name>' (<cli>)` that needs a login and how to restore it (for Claude,
+`claude auth login` on that host, or `claude setup-token` with
+`CLAUDE_CODE_OAUTH_TOKEN`). Log the CLI back in on that machine; nothing needs changing
+in SWARM. The record is re-tested by one real run at most once an hour, so the work
+resumes by itself within that hour of the login returning.
+
 **Updating one from the control plane.** A machine can be asked to move its SWARM
 **install root** to a build and restart into it, instead of pulling by hand on every
 host (issue #933) — and since issue #975 there is no per-host setting that can refuse.
