@@ -1,7 +1,8 @@
-import { and, asc, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
 
 import type { AgentCli } from '../../harness/agent-cli.js';
 import { getDb } from '../client.js';
+import { dispatches } from '../schema/dispatches.js';
 import { workerCliLoginRequired } from '../schema/workerCliLoginRequired.js';
 
 /**
@@ -18,6 +19,11 @@ export const CLI_LOGIN_RECHECK_MS = 60 * 60 * 1000;
  * CLI, when the outage started, when it was last seen again, and the headline of
  * the run that last recorded it. The read-model sibling of the gate's
  * `workerId → Set<cli>` map, exactly as `WorkerCliRateLimit` is for cool-downs.
+ *
+ * `projectId` is the project of the dispatch whose run recorded it, or `null` when
+ * that dispatch was never recorded or is gone. It exists so a scoped reader can
+ * withhold `detail` — a run headline naming that project's phase and task or pull
+ * request — from a viewer outside the project; it is not wire data.
  */
 export interface WorkerCliLoggedOut {
 	workerId: string;
@@ -25,6 +31,7 @@ export interface WorkerCliLoggedOut {
 	observedAt: Date;
 	lastObservedAt: Date;
 	detail: string | null;
+	projectId: string | null;
 }
 
 /**
@@ -118,7 +125,9 @@ export async function listActiveWorkerCliLoggedOut(
  * that polls, and rows ordered by CLI so a rendered list is stable between polls.
  *
  * The same backstop filter applies — a lapsed row is not returned — and an empty
- * `workerIds` answers an empty map without touching the database.
+ * `workerIds` answers an empty map without touching the database. Each record
+ * carries its recording dispatch's `projectId` (left-joined, so a missing or
+ * never-recorded dispatch reads as `null` rather than dropping the row).
  */
 export async function listActiveCliLoggedOutForWorkers(
 	workerIds: string[],
@@ -127,8 +136,16 @@ export async function listActiveCliLoggedOutForWorkers(
 	const byWorker = new Map<string, WorkerCliLoggedOut[]>();
 	if (workerIds.length === 0) return byWorker;
 	const rows = await getDb()
-		.select()
+		.select({
+			workerId: workerCliLoginRequired.workerId,
+			cli: workerCliLoginRequired.cli,
+			observedAt: workerCliLoginRequired.observedAt,
+			lastObservedAt: workerCliLoginRequired.lastObservedAt,
+			detail: workerCliLoginRequired.detail,
+			projectId: dispatches.projectId,
+		})
 		.from(workerCliLoginRequired)
+		.leftJoin(dispatches, eq(dispatches.id, workerCliLoginRequired.dispatchId))
 		.where(
 			and(
 				inArray(workerCliLoginRequired.workerId, workerIds),
@@ -144,6 +161,7 @@ export async function listActiveCliLoggedOutForWorkers(
 			observedAt: row.observedAt,
 			lastObservedAt: row.lastObservedAt,
 			detail: row.detail,
+			projectId: row.projectId ?? null,
 		});
 		byWorker.set(row.workerId, records);
 	}

@@ -893,7 +893,8 @@ export type DashboardProjectScope = string[] | null;
  * released worker keeps its last heartbeat), and `currentRun` is exposed only
  * while that run is actually `running` **and** belongs to a project in scope —
  * an in-flight run from an inaccessible project never leaks through a worker the
- * viewer happens to share another project with.
+ * viewer happens to share another project with. A logged-out CLI's `detail` (the
+ * recording run's headline) is withheld by the same rule.
  */
 export async function listDashboardWorkers(
 	projectScope: DashboardProjectScope,
@@ -1102,7 +1103,7 @@ async function assembleDashboardWorker(
 		// about in one query, so an assembler-side read would re-introduce the N+1 the
 		// batched repository read exists to avoid.
 		rateLimits,
-		loginRequiredClis,
+		loginRequiredClis: withholdInaccessibleLoginDetail(loginRequiredClis, accessible),
 		build: worker.build,
 		version: worker.version,
 		buildIsCurrent: buildMatchesControlPlane(worker.build, controlPlaneBuild),
@@ -1117,6 +1118,27 @@ async function assembleDashboardWorker(
 			allowedClis: enrollment.allowedClis,
 		})),
 	};
+}
+
+/**
+ * A machine's logged-out CLIs as a viewer in `accessible` may see them (issue #1503).
+ * Which CLI is logged out, and since when, is a fact about the machine and stays
+ * visible to everyone who may see the worker. `detail` is not: it is the recording
+ * run's headline, naming that project's phase and task or pull request, so — exactly
+ * as `currentRun` is withheld — it is nulled for a restricted viewer unless the
+ * recording dispatch's project is in scope. A record whose dispatch is unknown or
+ * gone cannot be attributed, so it is withheld too. An administrator sees it all.
+ */
+function withholdInaccessibleLoginDetail(
+	records: WorkerCliLoggedOut[],
+	accessible: Set<string> | null,
+): WorkerCliLoggedOut[] {
+	if (!accessible) return records;
+	return records.map((record) =>
+		record.projectId !== null && accessible.has(record.projectId)
+			? record
+			: { ...record, detail: null },
+	);
 }
 
 async function getIfRunningAndAccessible(

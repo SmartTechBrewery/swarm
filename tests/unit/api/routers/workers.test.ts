@@ -804,7 +804,8 @@ describe('workers.getById (worker detail, issue #477)', () => {
 	});
 
 	// Issue #1503 — the machine's live logged-out CLIs reach the wire with ISO
-	// instants and no per-record `workerId`, and as `[]` when there are none.
+	// instants and no per-record `workerId` or `projectId`, and as `[]` when there
+	// are none.
 	it('serializes the machine’s logged-out CLIs, and an empty list when there are none', async () => {
 		listAccessibleProjectIds.mockResolvedValue(['p1']);
 		getMembership.mockResolvedValue(membershipFor('contributor'));
@@ -817,6 +818,8 @@ describe('workers.getById (worker detail, issue #477)', () => {
 						observedAt: new Date('2026-07-01T11:00:00.000Z'),
 						lastObservedAt: new Date('2026-07-01T11:30:00.000Z'),
 						detail: 'exited with code 1 (authentication failed)',
+						// Read-model only (review of #1506): never on the wire.
+						projectId: 'p1',
 					},
 				],
 			}),

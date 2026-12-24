@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { getDb } from '../../../src/db/client.js';
+import { createDispatch } from '../../../src/db/repositories/dispatchesRepository.js';
 import { createUser } from '../../../src/db/repositories/usersRepository.js';
 import {
 	CLI_LOGIN_RECHECK_MS,
@@ -10,8 +11,12 @@ import {
 	recordWorkerCliLoggedOut,
 } from '../../../src/db/repositories/workerCliLoginRequiredRepository.js';
 import { createWorker, removeWorker } from '../../../src/db/repositories/workersRepository.js';
+import { dispatches } from '../../../src/db/schema/dispatches.js';
 import { workerCliLoginRequired } from '../../../src/db/schema/workerCliLoginRequired.js';
+import type { SwarmJob } from '../../../src/queue/jobs.js';
+import { createMockScmWebhookJob } from '../../helpers/factories.js';
 import { truncateAll } from '../helpers/db.js';
+import { seedProject } from '../helpers/seed.js';
 
 const NOW = new Date('2026-12-24T12:00:00.000Z');
 const TEN_MINUTES_LATER = new Date(NOW.getTime() + 10 * 60 * 1000);
@@ -158,6 +163,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 					observedAt: NOW,
 					lastObservedAt: TEN_MINUTES_LATER,
 					detail: 'claude headline',
+					projectId: null,
 				},
 				{
 					workerId,
@@ -165,6 +171,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 					observedAt: NOW,
 					lastObservedAt: NOW,
 					detail: 'codex headline',
+					projectId: null,
 				},
 			]);
 			expect(live.get(otherWorkerId)?.map((row) => row.cli)).toEqual(['claude']);
@@ -177,6 +184,44 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 			expect(lapsed.get(workerId)?.map((row) => row.cli)).toEqual(['claude']);
 			expect(lapsed.has(otherWorkerId)).toBe(false);
 			expect(await listActiveCliLoggedOutForWorkers([], NOW)).toEqual(new Map());
+		});
+
+		// Review of #1506: the read carries the recording dispatch's project so a scoped
+		// viewer can be denied the run headline, and a missing dispatch reads as null.
+		it('reads each record’s recording dispatch project, null when it is unknown or gone', async () => {
+			const projectId = 'proj-login';
+			await seedProject({ id: projectId, repo: 'jkwiecien/login-repo' });
+			const { dispatch } = await createDispatch({
+				projectId,
+				jobPayload: { ...createMockScmWebhookJob(), projectId } as SwarmJob,
+				source: 'manual',
+			});
+			await recordWorkerCliLoggedOut({
+				workerId,
+				cli: 'claude',
+				observedAt: NOW,
+				dispatchId: dispatch.id,
+			});
+			await recordWorkerCliLoggedOut({ workerId, cli: 'codex', observedAt: NOW });
+			await recordWorkerCliLoggedOut({
+				workerId: otherWorkerId,
+				cli: 'claude',
+				observedAt: NOW,
+				dispatchId: DISPATCH,
+			});
+
+			const live = await listActiveCliLoggedOutForWorkers([workerId, otherWorkerId], NOW);
+
+			expect(live.get(workerId)?.map((row) => [row.cli, row.projectId])).toEqual([
+				['claude', projectId],
+				['codex', null],
+			]);
+			// `DISPATCH` names no row at all — the left join keeps the record.
+			expect(live.get(otherWorkerId)?.map((row) => row.projectId)).toEqual([null]);
+
+			await getDb().delete(dispatches).where(eq(dispatches.id, dispatch.id));
+			const afterDelete = await listActiveCliLoggedOutForWorkers([workerId], NOW);
+			expect(afterDelete.get(workerId)?.map((row) => row.projectId)).toEqual([null, null]);
 		});
 
 		it('cascades a deregistered worker’s rows away with it', async () => {
