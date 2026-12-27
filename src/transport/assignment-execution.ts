@@ -1086,6 +1086,9 @@ function buildDbFreePhaseInputs({
 		// The pull request an earlier run delivered (issue #1334), resolved control-plane
 		// side — this worker has no run record to read it from.
 		deliveredPullRequestUrl: assignment.deliveredPullRequestUrl,
+		// What this dispatch's previous attempt deferred on (issue #1508), so a re-check
+		// that cannot read the blockers stays held rather than proceeding.
+		heldOnDependencies: assignment.heldOnDependencies,
 		prNumber: assignment.prNumber,
 		prBranch: assignment.prBranch,
 		headSha: assignment.headSha,

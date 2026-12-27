@@ -280,4 +280,79 @@ describe('assertDependenciesSatisfied', () => {
 		await expect(assertDependenciesSatisfied(pm, workItem)).resolves.toBeUndefined();
 		expect(listBlockers).not.toHaveBeenCalled();
 	});
+
+	/**
+	 * Issue #1508: a dispatch whose previous attempt deferred on recorded blockers is
+	 * known to be blocked, so a re-check that cannot read them must not read the
+	 * failure as "nothing blocks it" — the incident's sixteenth attempt did exactly
+	 * that after fifteen deferrals on four still-open blockers.
+	 */
+	describe('after an earlier dependency wait (issue #1508)', () => {
+		const held = [
+			{ reference: '#1041', url: 'https://github.com/o/r/issues/1041' },
+			{ reference: 'o/platform#3185', url: 'https://github.com/o/platform/issues/3185' },
+		];
+		const failingRead = () =>
+			vi.fn(async (): Promise<WorkItemBlocker[]> => {
+				throw new Error('GitHub 502');
+			});
+
+		it('stays held on the earlier blockers when the re-check cannot read them', async () => {
+			const pm = pmWith({ listBlockers: failingRead() });
+			const error = await assertDependenciesSatisfied(pm, workItem, held).catch((e) => e);
+			expect(error).toBeInstanceOf(DependencyBlockedError);
+			// Carried as recorded, open relationships, so the next deferral records them
+			// again and a run of failed reads keeps holding until the wait budget ends.
+			expect((error as DependencyBlockedError).blockers).toEqual([
+				expect.objectContaining({
+					reference: '#1041',
+					url: held[0]?.url,
+					open: true,
+					source: 'dependency',
+				}),
+				expect.objectContaining({ reference: 'o/platform#3185', open: true }),
+			]);
+		});
+
+		it('logs that it stayed held rather than proceeding', async () => {
+			const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+			try {
+				const pm = pmWith({ listBlockers: failingRead() });
+				await findGatingBlockers(pm, workItem, held);
+				expect(warn).toHaveBeenCalledWith(
+					expect.stringContaining('staying held'),
+					expect.objectContaining({ blockers: ['#1041', 'o/platform#3185'] }),
+				);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+
+		it('proceeds once a successful read shows none is open', async () => {
+			const pm = pmWith({
+				listBlockers: vi.fn(async () => [blocker({ reference: '#1041', open: false })]),
+			});
+			await expect(assertDependenciesSatisfied(pm, workItem, held)).resolves.toBeUndefined();
+		});
+
+		it('gates on what a successful read finds, not on the earlier list', async () => {
+			const pm = pmWith({ listBlockers: vi.fn(async () => [blocker({ reference: '#7' })]) });
+			await expect(assertDependenciesSatisfied(pm, workItem, held)).rejects.toMatchObject({
+				blockers: [expect.objectContaining({ reference: '#7' })],
+			});
+		});
+
+		it('still fails open on a first check that cannot read the blockers', async () => {
+			const pm = pmWith({ listBlockers: failingRead() });
+			await expect(assertDependenciesSatisfied(pm, workItem, [])).resolves.toBeUndefined();
+			await expect(assertDependenciesSatisfied(pm, workItem)).resolves.toBeUndefined();
+		});
+
+		it('gates on nothing for a provider without dependency support', async () => {
+			const listBlockers = failingRead();
+			const pm = pmWith({ supportsDependencies: false, listBlockers });
+			await expect(assertDependenciesSatisfied(pm, workItem, held)).resolves.toBeUndefined();
+			expect(listBlockers).not.toHaveBeenCalled();
+		});
+	});
 });

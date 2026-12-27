@@ -1781,9 +1781,10 @@ describe('runPlanningPhase', () => {
 			await runPlanningPhase(deps);
 
 			expect(blockedByPairs(deps)).toEqual(CHAINING_PAIRS);
-			// One `listBlockers` call only — the phase-start dependency gate's. With no
-			// dependent to carry, the cycle read is never worth a board call.
-			expect(deps.pm.listBlockers).toHaveBeenCalledTimes(1);
+			// Two `listBlockers` calls — the phase-start dependency gate's, and the
+			// split's single read of the item's own blockers, which its children inherit
+			// (issue #1508) and the cycle check reuses rather than reading again.
+			expect(deps.pm.listBlockers).toHaveBeenCalledTimes(2);
 			expect(deps.pm.findWorkItemByUrlSuffix).not.toHaveBeenCalled();
 		});
 
@@ -1936,6 +1937,210 @@ describe('runPlanningPhase', () => {
 			expect(result.split?.subTaskItemIds).toEqual(['PVTI_Second slice', 'PVTI_Third slice']);
 			expect(blockedByPairs(deps)).toEqual(CHAINING_PAIRS);
 			expect(deps.pm.addLabel).toHaveBeenCalledWith('PVTI_Third slice', PLANNED_LABEL);
+		});
+	});
+
+	/**
+	 * Guard 4 (issue #1508): a split child waits for everything the item it was split
+	 * from was natively waiting for. Without it an independent child (`dependsOn: []`)
+	 * had no blockers at all and started Implementation while the original's outside
+	 * prerequisites were still open.
+	 */
+	describe('a split child inherits the item’s open blockers (issue #1508)', () => {
+		const PLATFORM_URL = 'https://github.com/o/platform/issues/3185';
+		const MOBILE_URL = 'https://github.com/o/r/issues/1041';
+
+		/** A native blocker in the GitHub Projects shape — an issue, so no card `id`. */
+		function blocker(overrides: Partial<WorkItemBlocker> = {}): WorkItemBlocker {
+			return {
+				reference: '#1041',
+				url: MOBILE_URL,
+				title: 'Mobile prerequisite',
+				open: true,
+				source: 'dependency',
+				...overrides,
+			};
+		}
+
+		/** The board cards the blockers' issues sit on — one of them in another repository. */
+		const CARDS: Record<string, string> = {
+			[MOBILE_URL]: 'PVTI_1041',
+			[PLATFORM_URL]: 'PVTI_3185',
+		};
+
+		/**
+		 * The parent's blockers as the split reads them. The gate's own read at the
+		 * start of the phase fails, which is how the incident's planning run got past
+		 * blockers it had deferred on fifteen times.
+		 */
+		function withParentBlockers(deps: ReturnType<typeof makeDeps>, blockers: WorkItemBlocker[]) {
+			deps.pm.listBlockers
+				.mockRejectedValueOnce(new Error('blockers read failed: 502'))
+				.mockResolvedValue(blockers);
+			deps.pm.findWorkItemByUrlSuffix.mockImplementation(async (url) =>
+				CARDS[url] ? createMockWorkItem({ id: CARDS[url], url }) : undefined,
+			);
+			return deps;
+		}
+
+		const edgesOf = (deps: ReturnType<typeof makeDeps>, itemId: string) =>
+			deps.pm.addBlockedBy.mock.calls
+				.filter(([id]) => id === itemId)
+				.map(([, blockerId]) => blockerId);
+
+		beforeEach(() => {
+			splitExists = true;
+			splitContents = JSON.stringify({
+				sharedName: SHARED_NAME,
+				mainTask: { title: 'First slice', description: 'Just the API' },
+				subTasks: [
+					{ title: 'Docs slice', description: 'Docs only', plan: '# Docs', dependsOn: [] },
+					{ title: 'UI slice', description: 'Uses the API', plan: '# UI', dependsOn: [1] },
+				],
+			});
+		});
+
+		it('records every open blocker on an independent child — a cross-repository one too — before advancing it', async () => {
+			const deps = withParentBlockers(makeDeps(), [
+				blocker(),
+				blocker({ reference: 'o/platform#3185', url: PLATFORM_URL, title: 'Platform API' }),
+			]);
+
+			const result = await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(edgesOf(deps, 'PVTI_Docs slice')).toEqual(['PVTI_1041', 'PVTI_3185']);
+			expect(edgesOf(deps, 'PVTI_UI slice')).toEqual(['PVTI_item18', 'PVTI_1041', 'PVTI_3185']);
+			// The whole URL is the lookup key, so the other repository's issue resolves to
+			// its own card rather than a same-numbered one here.
+			expect(deps.pm.findWorkItemByUrlSuffix).toHaveBeenCalledWith(PLATFORM_URL);
+			// Recorded before the move the Implementation dispatch keys on.
+			const lastEdge = Math.max(
+				...deps.pm.addBlockedBy.mock.calls
+					.map((call, index) => (call[0] === 'PVTI_Docs slice' ? index : -1))
+					.map((index) => deps.pm.addBlockedBy.mock.invocationCallOrder[index] ?? -1),
+			);
+			const advanceIndex = deps.pm.moveWorkItem.mock.calls.findIndex(
+				(call) => (call as unknown[])[0] === 'PVTI_Docs slice' && (call as unknown[])[1] === 'todo',
+			);
+			expect(advanceIndex).toBeGreaterThanOrEqual(0);
+			expect(deps.pm.moveWorkItem.mock.invocationCallOrder[advanceIndex]).toBeGreaterThan(lastEdge);
+			expect(result.advancedItemIds).toEqual(
+				expect.arrayContaining(['PVTI_Docs slice', 'PVTI_UI slice']),
+			);
+			// The note no longer tells the child nothing blocks it.
+			const docsNote = childComment(deps, 'PVTI_Docs slice', false);
+			expect(docsNote).toContain('**Also waits for**');
+			expect(docsNote).toContain(`- o/platform#3185: Platform API (${PLATFORM_URL})`);
+			expect(docsNote).toContain('stays blocked until the prerequisites above are done');
+			expect(docsNote).not.toContain('Nothing blocks it');
+		});
+
+		it('uses a blocker’s own card id when the provider supplies one', async () => {
+			const deps = withParentBlockers(makeDeps(), [blocker({ id: 'PVTI_linear' })]);
+
+			await runPlanningPhase(deps);
+
+			expect(edgesOf(deps, 'PVTI_Docs slice')).toEqual(['PVTI_linear']);
+			expect(deps.pm.findWorkItemByUrlSuffix).not.toHaveBeenCalled();
+		});
+
+		it('carries neither a closed blocker nor a prose-only prerequisite', async () => {
+			const deps = withParentBlockers(makeDeps(), [
+				blocker({ open: false }),
+				blocker({ reference: 'o/platform#3185', url: PLATFORM_URL, source: 'mention' }),
+			]);
+
+			const result = await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(edgesOf(deps, 'PVTI_Docs slice')).toEqual([]);
+			expect(edgesOf(deps, 'PVTI_UI slice')).toEqual(['PVTI_item18']);
+			expect(result.advancedItemIds).toEqual(
+				expect.arrayContaining(['PVTI_Docs slice', 'PVTI_UI slice']),
+			);
+			expect(childComment(deps, 'PVTI_Docs slice', false)).not.toContain('**Also waits for**');
+		});
+
+		it('creates no cycle and never points a child at the item or itself', async () => {
+			const deps = withParentBlockers(makeDeps(), [
+				// The item natively blocks this one too — a cycle the gate would drop.
+				blocker(),
+				// A blocker that resolves to the item itself.
+				blocker({ reference: '#18', url: 'https://github.com/o/r/issues/18', id: 'PVTI_item18' }),
+				blocker({ reference: 'o/platform#3185', url: PLATFORM_URL }),
+			]);
+			deps.pm.listDependents.mockResolvedValue([
+				{ reference: '#1041', url: MOBILE_URL, title: 'Mobile prerequisite', open: true },
+			]);
+
+			await runPlanningPhase(deps);
+
+			expect(edgesOf(deps, 'PVTI_Docs slice')).toEqual(['PVTI_3185']);
+			expect(edgesOf(deps, 'PVTI_UI slice')).toEqual(['PVTI_item18', 'PVTI_3185']);
+			// …and the cyclic one is not handed an edge on the children from the other
+			// side either (guard 3's own backstop).
+			expect(edgesOf(deps, 'PVTI_1041')).toEqual([]);
+		});
+
+		it('does not auto-advance any child when the item’s blockers cannot be read', async () => {
+			const deps = makeDeps();
+			// The gate's read succeeds; the split's own read fails.
+			deps.pm.listBlockers
+				.mockResolvedValueOnce([])
+				.mockRejectedValueOnce(new Error('blockers read failed: 502'));
+
+			const result = await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(result.split?.subTaskItemIds).toEqual(['PVTI_Docs slice', 'PVTI_UI slice']);
+			expect(deps.pm.moveWorkItem).not.toHaveBeenCalledWith('PVTI_Docs slice', 'todo');
+			expect(deps.pm.moveWorkItem).not.toHaveBeenCalledWith('PVTI_UI slice', 'todo');
+			expect(deps.pm.moveWorkItem).toHaveBeenCalledWith('PVTI_Docs slice', 'planning');
+			expect(result.advancedItemIds ?? []).not.toContain('PVTI_Docs slice');
+			// Visible on the card, not only in the log.
+			const docsNote = childComment(deps, 'PVTI_Docs slice', false);
+			expect(docsNote).toContain('could not copy every recorded prerequisite');
+			expect(docsNote).toContain('placed it in **Planning**');
+		});
+
+		it('holds only the child whose inherited edge could not be recorded', async () => {
+			const deps = withParentBlockers(makeDeps(), [blocker()]);
+			deps.pm.addBlockedBy.mockImplementation(async (id, blockerId) => {
+				if (id === 'PVTI_Docs slice' && blockerId === 'PVTI_1041') {
+					throw new Error('blocked-by write failed: 502');
+				}
+			});
+
+			const result = await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(deps.pm.moveWorkItem).not.toHaveBeenCalledWith('PVTI_Docs slice', 'todo');
+			expect(deps.pm.moveWorkItem).toHaveBeenCalledWith('PVTI_UI slice', 'todo');
+			expect(result.advancedItemIds ?? []).not.toContain('PVTI_Docs slice');
+			expect(childComment(deps, 'PVTI_Docs slice', false)).toContain(
+				'could not copy every recorded prerequisite',
+			);
+		});
+
+		it('does not auto-advance a child when a blocker is on no board card', async () => {
+			const deps = withParentBlockers(makeDeps(), [
+				blocker({ reference: 'o/elsewhere#7', url: 'https://github.com/o/elsewhere/issues/7' }),
+			]);
+
+			await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(edgesOf(deps, 'PVTI_Docs slice')).toEqual([]);
+			expect(deps.pm.moveWorkItem).not.toHaveBeenCalledWith('PVTI_Docs slice', 'todo');
+		});
+
+		it('advances the children as before for a provider without dependency support', async () => {
+			const deps = makeDeps();
+			deps.pm.supportsDependencies = false;
+
+			await runPlanningPhase({ ...deps, autoAdvance: true });
+
+			expect(deps.pm.listBlockers).not.toHaveBeenCalled();
+			expect(deps.pm.addBlockedBy).not.toHaveBeenCalled();
+			expect(deps.pm.moveWorkItem).toHaveBeenCalledWith('PVTI_Docs slice', 'todo');
+			expect(deps.pm.moveWorkItem).toHaveBeenCalledWith('PVTI_UI slice', 'todo');
+			expect(childComment(deps, 'PVTI_Docs slice', false)).not.toContain('could not copy');
 		});
 	});
 
@@ -2395,6 +2600,73 @@ describe('runPlanningPhase', () => {
 				PVTI_dep: ['PVTI_child1', 'PVTI_child2', 'PVTI_item18'],
 			});
 			expect(snapshot(retriedBoard)).toEqual(snapshot(cleanBoard));
+		});
+
+		it('records the item’s inherited blockers once however often the split is delivered (issue #1508)', async () => {
+			/** One board seeded with an outside card the parent is natively blocked by. */
+			function withOutsideBlocker(): Board {
+				return {
+					items: [],
+					comments: [],
+					blockedBy: new Map([['PVTI_item18', new Set(['PVTI_ext'])]]),
+					externals: [
+						createMockWorkItem({
+							id: 'PVTI_ext',
+							title: 'Outside prerequisite',
+							url: 'https://example.test/PVTI_ext',
+						}),
+					],
+				};
+			}
+			/** Every edge write the attempts make, so a later delivery that wrote again shows. */
+			function recordingWrites(deps: ReturnType<typeof makeDeps>, writes: string[]) {
+				const add = deps.pm.addBlockedBy.getMockImplementation();
+				deps.pm.addBlockedBy.mockImplementation(async (id, blockerId) => {
+					writes.push(`${id}<-${blockerId}`);
+					await add?.(id, blockerId);
+				});
+				// The gate's own read fails, as in the incident, so the split runs at all.
+				deps.pm.listBlockers.mockRejectedValueOnce(new Error('blockers read failed: 502'));
+				return deps;
+			}
+			const snapshot = (b: Board) =>
+				Object.fromEntries(
+					[...b.blockedBy.entries()]
+						.sort(([a], [c]) => a.localeCompare(c))
+						.map(([id, ids]) => [id, [...ids].sort()]),
+				);
+
+			const cleanBoard = withOutsideBlocker();
+			await runPlanningPhase({
+				...recordingWrites(onBoard(makeDeps(), cleanBoard), []),
+				runId: 'run-clean',
+			});
+
+			const retriedBoard = withOutsideBlocker();
+			const writes: string[] = [];
+			const first = recordingWrites(onBoard(makeDeps(), retriedBoard), writes);
+			failCreateOnCall(first, 2);
+			await expect(runPlanningPhase({ ...first, runId: 'run-A' })).rejects.toThrow(
+				'create-item failed: 502',
+			);
+			await runPlanningPhase({
+				...recordingWrites(onBoard(makeDeps(), retriedBoard), writes),
+				runId: 'run-A',
+			});
+			// A third delivery of the finished split writes nothing new at all.
+			const afterRetry = writes.length;
+			await runPlanningPhase({
+				...recordingWrites(onBoard(makeDeps(), retriedBoard), writes),
+				runId: 'run-A',
+			});
+
+			expect(snapshot(cleanBoard)).toEqual({
+				PVTI_child1: ['PVTI_ext', 'PVTI_item18'],
+				PVTI_child2: ['PVTI_child1', 'PVTI_ext', 'PVTI_item18'],
+				PVTI_item18: ['PVTI_ext'],
+			});
+			expect(snapshot(retriedBoard)).toEqual(snapshot(cleanBoard));
+			expect(writes.length).toBe(afterRetry);
 		});
 	});
 

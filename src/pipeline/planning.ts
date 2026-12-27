@@ -61,7 +61,10 @@ import {
 import { agentRunError, agentRunFailed } from '@/harness/agent-failure.js';
 import type { ReasoningLevel } from '@/harness/models.js';
 import { logger } from '@/lib/logger.js';
-import { assertDependenciesSatisfied } from '@/pipeline/dependency-guard.js';
+import {
+	assertDependenciesSatisfied,
+	type HeldDependencyBlocker,
+} from '@/pipeline/dependency-guard.js';
 import {
 	buildPreplanContract,
 	embedPreplanMarker,
@@ -91,7 +94,12 @@ import {
 } from '@/pipeline/resume.js';
 import { resolveSplitNaming } from '@/pipeline/split-naming.js';
 import { resolveAutomationLabel } from '@/pm/automation-label.js';
-import { partitionBlockersBySource, partitionCyclicDependents } from '@/pm/dependencies.js';
+import {
+	openBlockers,
+	partitionBlockersBySource,
+	partitionCyclicBlockers,
+	partitionCyclicDependents,
+} from '@/pm/dependencies.js';
 import type { PmStatusKey } from '@/pm/pipeline.js';
 import type {
 	PMProvider,
@@ -365,6 +373,13 @@ export interface RunPlanningPhaseOptions {
 	 */
 	autoAdvance?: boolean;
 	/**
+	 * The blockers this dispatch's previous attempt deferred on (the job payload's
+	 * `dependencyBlockers`), or unset on a first check. A re-check that cannot read
+	 * the item's blockers stays held on these rather than proceeding (issue #1508,
+	 * `findGatingBlockers`).
+	 */
+	heldOnDependencies?: readonly HeldDependencyBlocker[];
+	/**
 	 * Whether the planning agent may split a too-large item into smaller sibling
 	 * tasks. Defaults to `true`. When off, the agent plans the item as a single
 	 * task (today's behavior) and any `proposed_split.json` it writes is ignored.
@@ -570,6 +585,58 @@ function splitChildOutcome(preparation: ChildPreparation): SplitChildOutcome {
 }
 
 /**
+ * What a split child inherited from the item it was split from (guard 4, issue
+ * #1508), as its note reports it: the outside prerequisites now recorded on it, and
+ * whether that inheritance is complete — `false` when the item's blockers could not
+ * be read, or one of them could not be recorded on the child.
+ */
+interface OutsidePrerequisites {
+	recorded: readonly WorkItemBlocker[];
+	complete: boolean;
+}
+
+const NO_OUTSIDE_PREREQUISITES: OutsidePrerequisites = { recorded: [], complete: true };
+
+/**
+ * The split note's lines about {@link OutsidePrerequisites}: the inherited blockers,
+ * by reference, and — when the inheritance is incomplete — a warning that SWARM may
+ * not know everything this child waits for, so it did not advance it. Nothing at all
+ * for a child of an item that was waiting for nothing.
+ */
+function outsidePrerequisiteLines(parent: WorkItem, outside: OutsidePrerequisites): string[] {
+	const lines: string[] = [];
+	if (outside.recorded.length > 0) {
+		lines.push(
+			`**Also waits for** — prerequisites recorded on **${parent.title}** before it was split, now recorded on this task too:`,
+			...outside.recorded.map((b) => `- ${b.reference}${b.title ? `: ${b.title}` : ''} (${b.url})`),
+			'',
+		);
+	}
+	if (!outside.complete) {
+		lines.push(
+			`⚠️ SWARM could not copy every recorded prerequisite of **${parent.title}** onto this task, so it`,
+			'did **not** move it to **ToDo** on its own. Check its blocked-by relationships against that',
+			'task’s before moving it on.',
+			'',
+		);
+	}
+	return lines;
+}
+
+/**
+ * What the split note's lifecycle advice says a child is waiting on: the inherited
+ * `prerequisites` when it has any (they are listed alongside any phases), else the
+ * earlier `phases`, else nothing — which makes the advice say nothing blocks it.
+ */
+function waitingOnLabel(
+	blocked: boolean,
+	outside: OutsidePrerequisites,
+): 'prerequisites' | 'phases' | undefined {
+	if (outside.recorded.length > 0) return 'prerequisites';
+	return blocked ? 'phases' : undefined;
+}
+
+/**
  * One earlier phase a split child is blocked by, with the phase number the child's
  * note names it by (issue #1176) — no longer derivable from a position in the list,
  * since a child is blocked only by the phases it really depends on.
@@ -622,8 +689,10 @@ export function splitChildCommentBody(
 	totalPhases: number,
 	preparation: ChildPreparation,
 	marker?: string,
+	outside: OutsidePrerequisites = NO_OUTSIDE_PREREQUISITES,
 ): string {
 	const blocked = blockers.length > 0;
+	const waitingOn = waitingOnLabel(blocked, outside);
 	const lines = [
 		`## 🧩 Phase ${phaseNumber} of ${totalPhases} — split from a larger task`,
 		'',
@@ -645,6 +714,7 @@ export function splitChildCommentBody(
 			'',
 		);
 	}
+	lines.push(...outsidePrerequisiteLines(parent, outside));
 	if (preparation.preplanPublished) {
 		lines.push(
 			'📋 The complete plan prepared for this task is published in the **Preplan** comment on',
@@ -657,8 +727,8 @@ export function splitChildCommentBody(
 			"SWARM has already prepared this task's plan and moved it to **ToDo** — this project",
 			'advances a finished plan automatically. It carries the `planned` label, so no',
 			'Planning-agent run is spent on it.',
-			blocked
-				? 'Its implementation stays blocked until the phases above are done, so SWARM does not start it early.'
+			waitingOn
+				? `Its implementation stays blocked until the ${waitingOn} above are done, so SWARM does not start it early.`
 				: 'Nothing blocks it, so its implementation can start right away, alongside the other phases.',
 			'To throw the saved plan away and have SWARM plan this task from scratch, remove the `planned` label',
 			'and move the card **Backlog → Planning**.',
@@ -668,8 +738,8 @@ export function splitChildCommentBody(
 			"SWARM has already prepared this task's plan and placed it in **Planning**. It carries the",
 			'`planned` label, so no Planning-agent run is spent on it, and it will **not** move to',
 			'**ToDo** on its own.',
-			blocked
-				? 'Its implementation stays blocked until the phases above are done — move it to **ToDo** when you are ready and its prerequisites have landed.'
+			waitingOn
+				? `Its implementation stays blocked until the ${waitingOn} above are done — move it to **ToDo** when you are ready and its prerequisites have landed.`
 				: 'Nothing blocks it — move it to **ToDo** when you are ready, whether or not the other phases have landed.',
 			'To throw the saved plan away and have SWARM plan this task from scratch, remove the `planned` label',
 			'and move the card **Backlog → Planning**.',
@@ -1049,6 +1119,19 @@ function readPlanOrThrow(
  * last one does ({@link carryDependentsForward}), on the same best-effort
  * swallow-and-log contract as the inward half.
  *
+ * **Guard 4 — what the item itself was waiting for (issue #1508).** A child carries
+ * part of the original's substance, so it waits for everything the original was
+ * natively blocked by — {@link linkBlockedBy} only ever names phases of this split, so
+ * an independent child (`dependsOn: []`) used to start Implementation the moment it
+ * was advanced, while phase 1 kept every outside prerequisite to itself. The item's
+ * open recorded blockers are read once before the first child exists
+ * ({@link readSplitBlockers}, {@link resolveInheritedBlockers}) and recorded on each
+ * child before it can be advanced ({@link linkInheritedBlockers}). Closed blockers,
+ * prose-only prerequisites (issue #643) and blockers the item itself natively blocks
+ * (a cycle, issue #639) are not carried. Unlike guards 2 and 3 this one is not purely
+ * best-effort: a child whose inheritance could not be read or recorded is not
+ * auto-advanced, because the gate would then read it as having no prerequisites.
+ *
  * **Auto-advance reaches the children too (issue #911).** With `autoAdvance` on, a
  * child that really holds its plan is moved on to {@link NEXT_STATUS} with the source
  * task — per child, after its `blocked-by` edges are written and before its note is
@@ -1112,6 +1195,11 @@ async function applySplit(
 	// Read before the loop, so the clean run's reverse read cannot see the children
 	// this split is about to chain behind the parent (guard 3, issue #890).
 	const incomingDependents = await readSplitDependents(pm, parent);
+	// The parent's own blockers, read once: what every child inherits (guard 4, issue
+	// #1508) and what the dependents' cycle check consults (guard 3). Both need them
+	// before any child can be advanced or a dependent pointed at one.
+	const parentBlockers = await readSplitBlockers(pm, parent);
+	const inherited = await resolveInheritedBlockers(pm, parent, parentBlockers, incomingDependents);
 	for (const [childIndex, sub] of split.subTasks.entries()) {
 		const blockers = splitChildDependencies(sub, childIndex + 2).map((phaseNumber) => ({
 			phaseNumber,
@@ -1131,6 +1219,8 @@ async function applySplit(
 			deliveryId,
 			autoAdvance,
 			repository,
+			inherited,
+			phases,
 		});
 		subTaskItemIds.push(sibling.id);
 		if (advanced) advancedItemIds.push(sibling.id);
@@ -1143,6 +1233,7 @@ async function applySplit(
 		parent,
 		phases,
 		dependents: incomingDependents,
+		parentBlockers,
 		splitId,
 	});
 	return { subTaskItemIds, mainTaskUpdated: mainPatch !== undefined, advancedItemIds };
@@ -1191,6 +1282,10 @@ interface SpawnSplitChildOptions {
 	autoAdvance: boolean;
 	/** The repository every child is created in — the parent's ({@link acquireSplitChild}). */
 	repository: string;
+	/** The parent's open recorded blockers every child inherits (guard 4, issue #1508). */
+	inherited: InheritedBlockers;
+	/** The phases placed so far — phase 1 first — none of which a child may inherit. */
+	phases: readonly WorkItem[];
 }
 
 /**
@@ -1224,6 +1319,8 @@ async function spawnSplitChild(
 		deliveryId,
 		autoAdvance,
 		repository,
+		inherited,
+		phases,
 	} = options;
 	// Only a delivery with an identity can be replayed, so only one stamps its
 	// children — and `description` is the human description *plus* that stamp, the
@@ -1289,19 +1386,46 @@ async function spawnSplitChild(
 		splitId,
 		childIndex,
 	);
+	// Guard 4 (issue #1508): the split item's own open prerequisites, recorded on the
+	// child in the same window as guard 2 — before any advance. Unlike guard 2, a
+	// failure here holds the advance below, so the gate never reads the child as
+	// having no prerequisites when it really has some it was not given.
+	const outside = await linkInheritedBlockers(pm, sibling, {
+		inherited,
+		phases,
+		splitId,
+		childIndex,
+	});
 	// Auto-advance is the run's policy, applied to every card the run produced and
 	// not just the source task (issue #911) — but only to a child that really holds
 	// its plan: one deliberately left in Backlog by a failed preparation owes a
 	// Planning run, and advancing it would dispatch Implementation on an unplanned
-	// card. After `linkBlockedBy`, so its blockers are recorded before the status the
-	// Implementation dispatch keys on; before the note, so the note reports the
+	// card. After both blocker passes, so its blockers are recorded before the status
+	// the Implementation dispatch keys on; before the note, so the note reports the
 	// child's real final state instead of predicting one.
+	const advanceAllowed = prepared && autoAdvance;
+	if (advanceAllowed && !outside.complete) {
+		logger.warn(
+			"Planning — not auto-advancing a split child: the split item's prerequisites could not all be recorded on it",
+			{
+				parentId: parent.id,
+				siblingId: sibling.id,
+				splitId,
+				childIndex,
+				action:
+					"record the split item's open blocked-by relationships on this card, then move it to ToDo",
+			},
+		);
+	}
 	const advanced =
-		prepared && autoAdvance ? await advanceSplitChild(pm, sibling, splitId, childIndex) : false;
+		advanceAllowed && outside.complete
+			? await advanceSplitChild(pm, sibling, splitId, childIndex)
+			: false;
 	const preparation: ChildPreparation = { prepared, preplanPublished, planned, advanced };
 	await postSplitChildNote(pm, sibling, {
 		firstTask,
 		blockers,
+		outside,
 		phaseNumber: childIndex + 2,
 		totalPhases,
 		preparation,
@@ -1400,6 +1524,8 @@ async function acquireSplitChild(
 interface SplitChildNoteOptions {
 	firstTask: WorkItem;
 	blockers: readonly SplitPhaseBlocker[];
+	/** What the child inherited from the item it was split from (guard 4, issue #1508). */
+	outside: OutsidePrerequisites;
 	phaseNumber: number;
 	totalPhases: number;
 	preparation: ChildPreparation;
@@ -1424,7 +1550,8 @@ async function postSplitChildNote(
 	child: WorkItem,
 	options: SplitChildNoteOptions,
 ): Promise<void> {
-	const { firstTask, blockers, phaseNumber, totalPhases, preparation, marker, resumed } = options;
+	const { firstTask, blockers, outside, phaseNumber, totalPhases, preparation, marker, resumed } =
+		options;
 	if (resumed && marker && (await pm.findComment(child.id, marker))) {
 		logger.debug('Planning — split note already posted for this delivery; skipping', {
 			siblingId: child.id,
@@ -1434,7 +1561,15 @@ async function postSplitChildNote(
 	}
 	await pm.addComment(
 		child.id,
-		splitChildCommentBody(firstTask, blockers, phaseNumber, totalPhases, preparation, marker),
+		splitChildCommentBody(
+			firstTask,
+			blockers,
+			phaseNumber,
+			totalPhases,
+			preparation,
+			marker,
+			outside,
+		),
 	);
 }
 
@@ -1728,6 +1863,180 @@ async function readSplitDependents(pm: PMProvider, parent: WorkItem): Promise<Wo
 	}
 }
 
+/**
+ * Read the item being split's own blockers, once per split (issue #1508) — `[]` for a
+ * provider that models no dependencies, `undefined` with a logged warning when the
+ * read fails. Both passes that consume it treat `undefined` conservatively: no child
+ * is auto-advanced as if it inherited nothing ({@link resolveInheritedBlockers}), and
+ * no dependent is carried forward without its cycle check ({@link
+ * carryDependentsForward}).
+ */
+async function readSplitBlockers(
+	pm: PMProvider,
+	parent: WorkItem,
+): Promise<WorkItemBlocker[] | undefined> {
+	if (!pm.supportsDependencies) return [];
+	try {
+		return await pm.listBlockers(parent.id);
+	} catch (error) {
+		logger.warn(
+			'Planning — could not read the split item blockers; its children inherit none and are not auto-advanced',
+			{
+				parentId: parent.id,
+				error: error instanceof Error ? error.message : String(error),
+			},
+		);
+		return undefined;
+	}
+}
+
+/** One of the split item's prerequisites, resolved to the board card a child is blocked by. */
+interface InheritedBlocker {
+	/** The blocker's provider-native work-item id — what {@link PMProvider.addBlockedBy} takes. */
+	id: string;
+	blocker: WorkItemBlocker;
+}
+
+/**
+ * The split item's prerequisites every child inherits (guard 4, issue #1508), and
+ * whether that set is known to be complete.
+ */
+interface InheritedBlockers {
+	blockers: readonly InheritedBlocker[];
+	/**
+	 * `false` when the item's blockers could not be read, or one of them could not be
+	 * resolved to a board card — either way a child may be missing a prerequisite, so
+	 * it must not be auto-advanced as though it had none.
+	 */
+	complete: boolean;
+}
+
+/**
+ * Pick the split item's blockers a child must inherit and resolve each to a board
+ * card: the **open**, **recorded** ones (a closed blocker gates nothing, and a
+ * prose-only prerequisite never gates, issue #643), minus any the item natively
+ * blocks — the gate's own cycle backstop (issue #639), applied before an edge is
+ * written rather than after. That is exactly the set the dependency gate would hold
+ * the item itself on.
+ *
+ * A blocker that already carries its card id (Linear, Jira) is used as is; GitHub
+ * Projects' blockers are *issues*, possibly in another repository, so the card is
+ * found through the same whole-URL lookup {@link resolveDependentItemId} uses — the
+ * owner/repo it carries is what lets a cross-repository blocker on a shared board
+ * resolve. A blocker on no card, or whose lookup fails, cannot be recorded by any
+ * contract method, so it marks the inheritance incomplete and is logged.
+ */
+async function resolveInheritedBlockers(
+	pm: PMProvider,
+	parent: WorkItem,
+	parentBlockers: readonly WorkItemBlocker[] | undefined,
+	dependents: readonly WorkItemDependent[],
+): Promise<InheritedBlockers> {
+	if (!parentBlockers) return { blockers: [], complete: false };
+	const open = partitionBlockersBySource(openBlockers(parentBlockers)).gating;
+	const { gating, suppressed } = partitionCyclicBlockers(open, dependents);
+	for (const blocker of suppressed) {
+		logger.warn(
+			'Planning — a blocker of the split item is natively blocked by it; not handing it to the children',
+			{ parentId: parent.id, reference: blocker.reference },
+		);
+	}
+	const blockers: InheritedBlocker[] = [];
+	let complete = true;
+	for (const blocker of gating) {
+		const id = await resolveBlockerItemId(pm, parent, blocker);
+		if (!id) {
+			complete = false;
+			continue;
+		}
+		if (id !== parent.id && !blockers.some((entry) => entry.id === id)) {
+			blockers.push({ id, blocker });
+		}
+	}
+	return { blockers, complete };
+}
+
+/**
+ * The board card behind one of the split item's blockers, or `undefined` — logged —
+ * when there is none or the lookup failed ({@link resolveInheritedBlockers}).
+ */
+async function resolveBlockerItemId(
+	pm: PMProvider,
+	parent: WorkItem,
+	blocker: WorkItemBlocker,
+): Promise<string | undefined> {
+	if (blocker.id) return blocker.id;
+	try {
+		const id = blocker.url ? (await pm.findWorkItemByUrlSuffix(blocker.url))?.id : undefined;
+		if (id) return id;
+		logger.warn(
+			'Planning — a blocker of the split item is not on the board, so its children cannot inherit it',
+			{
+				parentId: parent.id,
+				reference: blocker.reference,
+				url: blocker.url,
+				action: 'add the issue to the board and record it as a blocker of each split child',
+			},
+		);
+	} catch (error) {
+		logger.warn('Planning — could not resolve a blocker of the split item to a board card', {
+			parentId: parent.id,
+			reference: blocker.reference,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return undefined;
+}
+
+/** What {@link linkInheritedBlockers} needs for one child. */
+interface LinkInheritedBlockersOptions {
+	inherited: InheritedBlockers;
+	/** The split's phases placed so far; none of them is ever inherited. */
+	phases: readonly WorkItem[];
+	splitId: string;
+	childIndex: number;
+}
+
+/**
+ * Record `child` as blocked by every prerequisite it inherits from the split item
+ * (guard 4, issue #1508), and report what landed. Every write is an `addBlockedBy`,
+ * idempotent by contract, so a repeated delivery of the same split re-asserts the
+ * same edges and creates none twice. A blocker that turns out to be the child itself
+ * or one of the split's own phases is skipped — an edge on either is a deadlock.
+ *
+ * Per-link failures are logged and swallowed, like {@link linkBlockedBy}, so the split
+ * still completes — but they make the result incomplete, which is what keeps the
+ * child from being auto-advanced ({@link spawnSplitChild}).
+ */
+async function linkInheritedBlockers(
+	pm: PMProvider,
+	child: WorkItem,
+	options: LinkInheritedBlockersOptions,
+): Promise<OutsidePrerequisites> {
+	const { inherited, phases, splitId, childIndex } = options;
+	if (!pm.supportsDependencies) return NO_OUTSIDE_PREREQUISITES;
+	const recorded: WorkItemBlocker[] = [];
+	let complete = inherited.complete;
+	for (const { id, blocker } of inherited.blockers) {
+		if (id === child.id || phases.some((phase) => phase.id === id)) continue;
+		try {
+			await pm.addBlockedBy(child.id, id);
+			recorded.push(blocker);
+		} catch (error) {
+			complete = false;
+			logger.warn("Planning — failed to record one of the split item's blockers on a child", {
+				itemId: child.id,
+				blockerId: id,
+				reference: blocker.reference,
+				splitId,
+				childIndex,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+	return { recorded, complete };
+}
+
 /** What {@link carryDependentsForward} needs for one split's outward pass. */
 interface CarryDependentsForwardOptions {
 	parent: WorkItem;
@@ -1735,6 +2044,8 @@ interface CarryDependentsForwardOptions {
 	phases: readonly WorkItem[];
 	/** The parent's dependents, as {@link readSplitDependents} read them. */
 	dependents: readonly WorkItemDependent[];
+	/** The parent's blockers, as {@link readSplitBlockers} read them; `undefined` when that failed. */
+	parentBlockers: readonly WorkItemBlocker[] | undefined;
 	splitId: string;
 }
 
@@ -1766,27 +2077,21 @@ function withoutSplitPhases(
  * Only recorded relationships are consulted — prose never decides a board write
  * (issue #643).
  *
- * `undefined` when the blocker read failed, which the caller treats as "carry
- * nothing". Deliberately the one *conservative* failure in this pass: a failed read
- * is not evidence that there is no cycle, and a spurious cycle edge is a durable
- * board defect a human has to unpick, whereas skipping leaves exactly today's
- * behaviour for the next delivery to redo.
+ * `undefined` when the blocker read failed ({@link readSplitBlockers}), which the
+ * caller treats as "carry nothing". Deliberately the one *conservative* failure in
+ * this pass: a failed read is not evidence that there is no cycle, and a spurious
+ * cycle edge is a durable board defect a human has to unpick, whereas skipping leaves
+ * exactly today's behaviour for the next delivery to redo.
  */
-async function withoutCyclicDependents(
-	pm: PMProvider,
+function withoutCyclicDependents(
 	parent: WorkItem,
 	dependents: readonly WorkItemDependent[],
-): Promise<WorkItemDependent[] | undefined> {
-	let blockers: WorkItemBlocker[];
-	try {
-		blockers = await pm.listBlockers(parent.id);
-	} catch (error) {
+	blockers: readonly WorkItemBlocker[] | undefined,
+): WorkItemDependent[] | undefined {
+	if (!blockers) {
 		logger.warn(
-			'Planning — could not read the split item blockers; carrying no dependents forward',
-			{
-				parentId: parent.id,
-				error: error instanceof Error ? error.message : String(error),
-			},
+			'Planning — the split item blockers could not be read; carrying no dependents forward',
+			{ parentId: parent.id },
 		);
 		return undefined;
 	}
@@ -1914,11 +2219,11 @@ async function carryDependentsForward(
 	pm: PMProvider,
 	options: CarryDependentsForwardOptions,
 ): Promise<void> {
-	const { parent, phases, dependents, splitId } = options;
+	const { parent, phases, dependents, parentBlockers, splitId } = options;
 	if (!pm.supportsDependencies || dependents.length === 0) return;
 	const external = withoutSplitPhases(dependents, phases);
 	if (external.length === 0) return;
-	const carried = await withoutCyclicDependents(pm, parent, external);
+	const carried = withoutCyclicDependents(parent, external, parentBlockers);
 	if (!carried || carried.length === 0) return;
 	for (const dependent of carried) {
 		await linkDependentToPhases(pm, dependent, options);
@@ -2596,6 +2901,7 @@ export async function runPlanningPhase(
 		autoSplit = DEFAULT_AUTO_SPLIT,
 		maxConcerns = DEFAULT_MAX_CONCERNS,
 		verifyPlan = DEFAULT_VERIFY_PLAN,
+		heldOnDependencies,
 		timeoutMs,
 		signal,
 		runAgent = runAgentCli,
@@ -2636,7 +2942,7 @@ export async function runPlanningPhase(
 	// depends on — so gating it would defer (and eventually fail) the very dispatch that
 	// re-applies a `planned` label whose write failed (see `markSplitChildPlanned`). A human who
 	// removes `planned` to force a genuine re-plan does hit the gate, which is right.
-	await assertDependenciesSatisfied(pm, workItem);
+	await assertDependenciesSatisfied(pm, workItem, heldOnDependencies);
 
 	const worktrees = options.worktrees ?? new GitWorktreeManager(project);
 

@@ -268,7 +268,9 @@ describe('real DB-free phase worktree lifecycle', () => {
 		// delivery's own marker, re-scope the parent, read what the item being split
 		// already blocks (issue #890 — once, before the first child exists, so the
 		// split's own children can never be carried forward; this board has no
-		// dependents, so it costs exactly that read and no write), look for a child
+		// dependents, so it costs exactly that read and no write), read the item's own
+		// blockers once more for its children to inherit (issue #1508 — before the
+		// first child, so none is advanced ahead of them), look for a child
 		// this delivery already created (issue #543), create it, publish its preplan,
 		// embed the marker, mark it planned, move it to Planning, chain its dependency
 		// edge, explain the split, post the parent's plan, mark the parent planned.
@@ -280,6 +282,7 @@ describe('real DB-free phase worktree lifecycle', () => {
 			'/pm/find-comment',
 			'/pm/update-item',
 			'/pm/dependents',
+			'/pm/blockers',
 			'/pm/find-item-by-marker',
 			'/pm/create-item',
 			'/pm/comment',

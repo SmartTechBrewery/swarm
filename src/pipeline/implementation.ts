@@ -91,7 +91,10 @@ import {
 	resolveCommitSubjectMaxLength,
 	resolveCommitSubjectPattern,
 } from '@/pipeline/commit-subject-pattern.js';
-import { assertDependenciesSatisfied } from '@/pipeline/dependency-guard.js';
+import {
+	assertDependenciesSatisfied,
+	type HeldDependencyBlocker,
+} from '@/pipeline/dependency-guard.js';
 import {
 	BLOCKED_REASON_FILENAME,
 	buildImplementationPrompt,
@@ -416,6 +419,13 @@ export interface RunImplementationPhaseOptions {
 	 * the pull request still open, the attempt resumes or adopts exactly as before.
 	 */
 	deliveredPullRequestUrl?: string;
+	/**
+	 * The blockers this dispatch's previous attempt deferred on (the job payload's
+	 * `dependencyBlockers`), or unset on a first check. A re-check that cannot read
+	 * the item's blockers stays held on these rather than proceeding (issue #1508,
+	 * `findGatingBlockers`).
+	 */
+	heldOnDependencies?: readonly HeldDependencyBlocker[];
 	/** Kill the agent run after this many ms. Omit for no timeout. */
 	timeoutMs?: number;
 	/** External cancellation — aborting kills the agent run. */
@@ -846,6 +856,7 @@ export async function runImplementationPhase(
 		commitSubject: storedCommitSubject,
 		onCommitSubjectNamed,
 		deliveredPullRequestUrl,
+		heldOnDependencies,
 		timeoutMs,
 		signal,
 		runAgent = runAgentCli,
@@ -862,7 +873,7 @@ export async function runImplementationPhase(
 	// (issue #643): a prerequisite found only in the item's prose is surfaced by the
 	// gate for a human and never defers the run. Planning runs the same shared gate
 	// at the same point in its own phase (issue #889), so the two cannot drift.
-	await assertDependenciesSatisfied(pm, workItem);
+	await assertDependenciesSatisfied(pm, workItem, heldOnDependencies);
 
 	const worktrees = options.worktrees ?? new GitWorktreeManager(project);
 	const reviewEnabled = project.pipeline?.review?.enabled !== false;

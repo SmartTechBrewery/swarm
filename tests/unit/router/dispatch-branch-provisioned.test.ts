@@ -221,6 +221,24 @@ describe('control-plane executePhase — branch-provisioned frame (issue #1241)'
 		});
 	});
 
+	// Issue #1508: the blockers the previous attempt deferred on travel to the worker,
+	// whose gate stays held on them if its re-check cannot read the item's blockers.
+	it('carries what the previous dependency wait deferred on to the worker', async () => {
+		const dependencyBlockers = [{ reference: '#1041', url: 'https://github.com/o/r/issues/1041' }];
+		const job: SwarmJob = {
+			...createMockPmWebhookJob(),
+			dispatchId: DISPATCH_ID,
+			dependencyBlockers,
+		};
+
+		await runWithProgress(job, provisioned());
+
+		expect(JSON.parse(String(ws.send.mock.calls[0][0]))).toMatchObject({
+			type: 'task-assignment',
+			heldOnDependencies: dependencyBlockers,
+		});
+	});
+
 	it('leaves a stored taskBranch intact when the frame names none', async () => {
 		const job: SwarmJob = {
 			...createMockPmWebhookJob(),
