@@ -503,6 +503,61 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 				expect(loaded?.rollout.status).toBe('completed');
 			});
 
+			it('waits for an advance pass whose give-up is not committed yet, then corrects it', async () => {
+				// The review's race: the pass writes the member `failed` under the rollout lock,
+				// and a come-back settles the run before that pass commits. A correction that
+				// looked for the give-up before taking the lock would see nothing and return 0.
+				const created = await createRollout({
+					requestedByUserId: adaId,
+					scope: 'owner',
+					target: 'main',
+					waveSize: 1,
+					workerIds: [adaWorkerId],
+				});
+				const rolloutId = created.rollout.id;
+				await advanceUnderRolloutLock(rolloutId, async (_loaded, write) => {
+					await write.setMember(adaWorkerId, {
+						state: 'verifying',
+						requestId: REQUEST_ID,
+						outcome: 'applied',
+					});
+				});
+
+				let release!: () => void;
+				const held = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				let markGivenUp!: () => void;
+				const givenUp = new Promise<void>((resolve) => {
+					markGivenUp = resolve;
+				});
+				const pass = advanceUnderRolloutLock(rolloutId, async (_loaded, write) => {
+					await write.setMember(adaWorkerId, { state: 'failed', message: GAVE_UP });
+					markGivenUp();
+					await held;
+				});
+				await givenUp;
+
+				let settled = false;
+				const correction = reviseAbandonedMembers(REQUEST_ID, GAVE_UP, {
+					state: 'done',
+					message: 'came back late',
+					settledAt: SETTLED_AT,
+				}).finally(() => {
+					settled = true;
+				});
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				expect(settled).toBe(false);
+
+				release();
+				await pass;
+				expect(await correction).toBe(1);
+				expect((await readRollout(rolloutId))?.members[0]).toMatchObject({
+					state: 'done',
+					message: 'came back late',
+				});
+			});
+
 			it('leaves a member that failed for another reason, or for another request, alone', async () => {
 				const otherReason = await givenAbandoned('npm ci failed');
 

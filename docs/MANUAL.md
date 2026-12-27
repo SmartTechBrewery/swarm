@@ -731,8 +731,8 @@ came back**, saying that whether the machine runs the new build is unknown. That
 the same two-minute window, and the same words, a fleet rollout uses for the same
 machine, whether or not a rollout asked it. A machine that reconnects on the requested
 build later still corrects both: its run completes, and a rollout line that gave up on
-it reads **Updated**. A machine that comes back on a different build fails the run,
-naming the build it came back on. So a failed update is
+it reads **Updated**. A machine that comes back still on the build it was moving off
+fails the run, naming that build — the same test the rollout applies to its line. So a failed update is
 diagnosable where every other failure is, and the history survives: the runs list is
 where you read when a machine was last updated and what happened, after the fact,
 while `swarm workers list` shows only its latest outcome. The run names the machine

@@ -128,6 +128,33 @@ describe('decideRunComeBack (issue #1510)', () => {
 		});
 	});
 
+	it('decides a commit target by the rollout moved-off test, not by an exact match', () => {
+		// A dirty build, or a moved commit that does not prefix the target, is what the
+		// rollout settles `done` (`decideComeBack`'s `buildMoved`). The run must read the
+		// same machine the same way, or the two views disagree again.
+		expect(
+			decideRunComeBack(
+				restartingRun(),
+				{ build: { commit: NEW_COMMIT, dirty: true } },
+				FRESH_LEASE,
+			),
+		).toEqual({ outcome: 'updated' });
+		expect(
+			decideRunComeBack(
+				restartingRun(),
+				onBuild('cccccccccccccccccccccccccccccccccccccccc'),
+				FRESH_LEASE,
+			),
+		).toEqual({ outcome: 'updated' });
+		expect(
+			decideRunComeBack(
+				restartingRun(),
+				{ build: { commit: OLD_COMMIT, dirty: true } },
+				FRESH_LEASE,
+			),
+		).toMatchObject({ outcome: 'failed' });
+	});
+
 	it('lets the lease stand alone where no build was declared on either side', () => {
 		const unknown = restartingRun({ maintenanceTarget: 'main', maintenancePreviousCommit: null });
 		expect(decideRunComeBack(unknown, { build: null }, FRESH_LEASE)).toEqual({

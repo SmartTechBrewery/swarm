@@ -770,7 +770,10 @@ function decideReportedOutcome(
  * build none of them end up running. So the commit the machine declares at handshake
  * (issue #918) has to have moved as well — and where that cannot be answered (no
  * build declared on one side or the other) the lease stands alone, rather than a
- * member being failed over a fact nobody recorded.
+ * member being failed over a fact nobody recorded. "Moved" is the test, not
+ * `buildIsOnTarget`: a `dirty` or non-prefix-matching build still counts as back. The
+ * machine's worker-update run is decided by this same test (`decideRunComeBack`,
+ * `./worker-update-come-back.ts`, issue #1510), so the two never disagree on one machine.
  *
  * Silence past {@link ABANDON_AFTER_MS} is the third verdict, and it has to be: a
  * machine that cannot start says nothing at all, so waiting for it to speak would wait

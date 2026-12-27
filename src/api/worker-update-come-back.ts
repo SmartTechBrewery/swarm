@@ -11,9 +11,8 @@
  * - **came back** — a lease taken *after* the report (issue #1071: an earlier one is
  *   the old daemon, or an old-build reconnect), and the build it declares is the one
  *   asked for. The run completes as `updated`.
- * - **came back elsewhere** — such a lease, on a build that is not the target (or, for
- *   a branch or tag target, whose commit never moved off the one it reported from).
- *   The run fails, naming the build it came back on.
+ * - **came back elsewhere** — such a lease, on a build whose commit never moved off
+ *   the one it reported from. The run fails, naming the build it came back on.
  * - **never came back** — no such lease within the come-back window. The run fails as
  *   `never-came-back`, in the words the rollout uses for the same machine.
  *
@@ -46,7 +45,6 @@ import {
 	neverCameBackRunError,
 	WORKER_UPDATE_COME_BACK_WINDOW_MS,
 } from '../identity/worker-update-run.js';
-import { buildIsOnTarget } from '../lib/build-identity.js';
 import { describeError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { NEVER_CAME_BACK_MESSAGE } from './worker-update-rollout.js';
@@ -55,11 +53,13 @@ import { NEVER_CAME_BACK_MESSAGE } from './worker-update-rollout.js';
  * What a reconnect says about one restart-reported run, or `undefined` when it says
  * nothing yet: no live session, or one taken before the report.
  *
- * "On the requested build" is `buildIsOnTarget` where the target is a commit. A branch
- * or tag cannot be compared against a declared commit, so there the commit having
- * moved off the one the machine reported from answers instead — and where neither
- * side declared a build, the fresh lease stands alone, exactly as the rollout decides
- * a member whose build nobody recorded.
+ * "On the requested build" is the rollout's own test, `decideComeBack`'s `buildMoved`
+ * (`./worker-update-rollout.ts`): the declared commit has moved off the one the machine
+ * reported from. It is deliberately not `buildIsOnTarget`, which also fails a `dirty`
+ * build or one that does not prefix-match a commit target — the rollout settles such a
+ * machine `done`, and a run that failed beside it would be the contradiction issue
+ * #1510 removed. Where either side declared no build, the fresh lease stands alone,
+ * exactly as the rollout decides a member whose build nobody recorded.
  *
  * A come-back elsewhere only fails a run still waiting: one already given up on stays
  * as it is, because it is no more updated than it was.
@@ -74,12 +74,11 @@ export function decideRunComeBack(
 	if (session.acquiredAt.getTime() <= reportedAt.getTime()) return undefined;
 
 	const target = run.maintenanceTarget ?? '';
-	const onTarget =
-		buildIsOnTarget(worker.build, target) ??
-		(worker.build && run.maintenancePreviousCommit
+	const buildMoved =
+		worker.build && run.maintenancePreviousCommit
 			? worker.build.commit !== run.maintenancePreviousCommit
-			: null);
-	if (onTarget !== false) return { outcome: 'updated' };
+			: undefined;
+	if (buildMoved !== false) return { outcome: 'updated' };
 	if (run.status !== 'running') return undefined;
 	return {
 		outcome: 'failed',
@@ -92,10 +91,13 @@ export function decideRunComeBack(
  * member that gave up on the same request.
  *
  * The member correction is made whether or not this run had been given up on itself:
- * the run's own give-up and the rollout's are two writes, and a come-back landing
- * between them can leave the member failed beside a run that never was. The
- * correction is guarded to members still failed with the rollout's own give-up line,
- * so it is a no-op everywhere else.
+ * the run's own give-up and the rollout's are two writes on two connections — the run
+ * commits at once, the member only when the advance pass that gave up on it commits —
+ * so a come-back can land between them in either order. `reviseAbandonedMembers` takes
+ * the rollout lock that pass holds before it looks for the give-up, so it waits for an
+ * uncommitted one and corrects it; a pass that starts after it sees this lease and
+ * never gives up. The correction is guarded to members still failed with the rollout's
+ * own give-up line, so it is a no-op everywhere else.
  */
 async function applyVerdict(
 	run: WorkerUpdateComeBackRun,
