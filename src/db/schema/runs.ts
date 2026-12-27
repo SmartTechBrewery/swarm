@@ -14,6 +14,7 @@ import {
 	uuid,
 } from 'drizzle-orm/pg-core';
 import type { AgentUsage } from '../../harness/usage.js';
+import type { WorkerUpdateRunOutcome } from '../../identity/worker-update-run.js';
 import type { Checkpoint } from '../../pipeline/checkpoint.js';
 import type { ProposedScope } from '../../pipeline/planning.js';
 import type { ResolveProblemOutcome } from '../../pipeline/resolve-problem.js';
@@ -146,6 +147,28 @@ export const runs = pgTable(
 		 * reads perfectly well with no machine named at all.
 		 */
 		maintenanceMachine: text('maintenance_machine'),
+		/**
+		 * What became of a `'worker-update'` run's request (issue #1510) — the
+		 * `WorkerUpdateRunOutcome` vocabulary (`../../identity/worker-update-run.ts`).
+		 * It is what tells "applied, restarting" from "came back on the new build" from
+		 * "applied and never came back", which `status` alone cannot: the first is still
+		 * `running`, the last `failed` like a refusal. Null until the machine answers,
+		 * and for every pipeline run.
+		 */
+		maintenanceOutcome: text('maintenance_outcome').$type<WorkerUpdateRunOutcome>(),
+		/**
+		 * When the machine reported `applied`/`adopted` (issue #1510) — the instant the
+		 * come-back window is measured from, and the one a lease must postdate to count
+		 * as a new daemon coming back. Null otherwise.
+		 */
+		maintenanceReportedAt: timestamp('maintenance_reported_at'),
+		/**
+		 * The commit the machine declared when it reported a restart (issue #1510) — the
+		 * build it was moving *off*. Only consulted when the target is a branch or tag,
+		 * which a declared commit cannot be compared against: a come-back whose commit
+		 * has not moved returned to the old build. Null when none was declared.
+		 */
+		maintenancePreviousCommit: text('maintenance_previous_commit'),
 		/** Registered worker that was authenticated and capacity-claimed for this attempt. */
 		workerId: uuid('worker_id').references(() => workers.id, { onDelete: 'set null' }),
 		/**

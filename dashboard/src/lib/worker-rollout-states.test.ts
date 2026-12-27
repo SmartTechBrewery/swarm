@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	describeRolloutMember,
 	describeRolloutMemberState,
 	describeRolloutStatus,
 	tallyRolloutMemberStates,
@@ -117,5 +118,36 @@ describe('tallyRolloutMemberStates (issue #1025)', () => {
 
 	it('answers an empty rollout with an empty tally', () => {
 		expect(tallyRolloutMemberStates([])).toEqual([]);
+	});
+});
+
+// Issue #1510 — a member's badge says what its run says.
+describe('describeRolloutMember', () => {
+	it('names a machine given up on after it applied as "Never came back"', () => {
+		const copy = describeRolloutMember({ state: 'failed', outcome: 'applied', abandoned: true });
+		expect(copy.label).toBe('Never came back');
+		expect(copy.tone).toBe('negative');
+	});
+
+	it('keeps "Failed" for a machine that answered badly, or went quiet before answering', () => {
+		expect(
+			describeRolloutMember({ state: 'failed', outcome: 'failed', abandoned: false }).label,
+		).toBe('Failed');
+		expect(describeRolloutMember({ state: 'failed', outcome: null, abandoned: true }).label).toBe(
+			'Failed',
+		);
+	});
+
+	it('names a machine waiting to come back "Restarting", as its run does', () => {
+		expect(describeRolloutMember({ state: 'verifying', outcome: 'applied' }).label).toBe(
+			'Restarting',
+		);
+	});
+
+	it('tells a machine that came back from one that was already current', () => {
+		expect(describeRolloutMember({ state: 'done', outcome: 'applied' }).label).toBe('Updated');
+		expect(describeRolloutMember({ state: 'done', outcome: 'already-current' }).label).toBe(
+			'Already current',
+		);
 	});
 });

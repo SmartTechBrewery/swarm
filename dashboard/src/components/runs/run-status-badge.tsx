@@ -4,6 +4,7 @@ import {
 	isCappedRequestChanges,
 	isManualActionRequired,
 } from '@/lib/force-re-review.js';
+import { describeWorkerUpdateOutcome } from '@/lib/worker-update-outcomes.js';
 
 type RunStatus = 'running' | 'completed' | 'failed' | 'deferred' | 'checkpointed' | 'queued';
 
@@ -74,6 +75,15 @@ interface RunStatusBadgeProps extends ComponentProps<'span'> {
 	 * act. Anything else keeps the lifecycle badge.
 	 */
 	resolveProblemOutcome?: string | null;
+	/**
+	 * What became of a worker-update run's request (issue #1510). It re-words the
+	 * lifecycle badge — never re-colours it — so a run still `running` because its
+	 * machine applied and is restarting reads **Restarting**, a `completed` one reads
+	 * **Updated** or **Already current**, and a `failed` one given up on reads **Never
+	 * came back**, in the same words the Workers screen uses. Only applied when the
+	 * outcome agrees with `status`; otherwise the lifecycle badge stands.
+	 */
+	maintenanceOutcome?: string | null;
 }
 
 interface BadgeConfig {
@@ -313,7 +323,30 @@ type BadgeInput = Pick<
 	| 'reviewCapSpent'
 	| 'reviewCapStop'
 	| 'resolveProblemOutcome'
+	| 'maintenanceOutcome'
 > & { timedOut: boolean; cancelled: boolean };
+
+/** The lifecycle status each worker-update outcome settles its run in (issue #1510). */
+const STATUS_FOR_MAINTENANCE_OUTCOME: Record<string, RunStatus> = {
+	restarting: 'running',
+	updated: 'completed',
+	'already-current': 'completed',
+	'never-came-back': 'failed',
+	failed: 'failed',
+};
+
+/**
+ * A worker-update run's badge: its lifecycle status's own hue, re-labelled with what
+ * became of the request, and that outcome's sentence as the tooltip.
+ */
+function maintenanceOutcomeConfig(
+	status: RunStatus,
+	outcome: string | null | undefined,
+): BadgeConfig | undefined {
+	const copy = describeWorkerUpdateOutcome(outcome);
+	if (!copy || !outcome || STATUS_FOR_MAINTENANCE_OUTCOME[outcome] !== status) return undefined;
+	return { ...STATUS_CONFIGS[status], text: copy.label, title: copy.description };
+}
 
 /**
  * A completed Review run's verdict badge. Both review-cap stops read "Manual
@@ -341,6 +374,8 @@ function resolveBadgeConfig(input: BadgeInput): BadgeConfig {
 	// The operator's stop is why the run ended, so it outranks a timeout flag.
 	if (status === 'failed' && cancelled) return CANCELED_CONFIG;
 	if (status === 'failed' && timedOut) return TIMED_OUT_CONFIG;
+	const maintenance = maintenanceOutcomeConfig(status, input.maintenanceOutcome);
+	if (maintenance) return maintenance;
 	// A resumable wall-clock kill settles deferred/checkpointed, so the timeout
 	// has to be legible on those rows too — as their own hue, re-labelled.
 	if (timedOut) {
@@ -380,6 +415,7 @@ export function RunStatusBadge({
 	reviewCapSpent,
 	reviewCapStop,
 	resolveProblemOutcome,
+	maintenanceOutcome,
 	className = '',
 	...props
 }: RunStatusBadgeProps) {
@@ -395,6 +431,7 @@ export function RunStatusBadge({
 		reviewCapSpent,
 		reviewCapStop,
 		resolveProblemOutcome,
+		maintenanceOutcome,
 	});
 
 	return (

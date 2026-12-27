@@ -387,4 +387,68 @@ describe('RunStatusBadge', () => {
 			expect(screen.getByText('Timed out')).not.toBeNull();
 		});
 	});
+	// Issue #1510 — a worker-update run reads what became of the machine, in the words
+	// the Workers screen uses, never "Completed" on the strength of an `applied` alone.
+	describe('worker-update runs', () => {
+		it('reads a running run whose machine applied as "Restarting", still pulsing', () => {
+			render(
+				<RunStatusBadge status="running" phase="worker-update" maintenanceOutcome="restarting" />,
+			);
+			const badge = screen.getByText('Restarting');
+			expect(badge.className).toContain('text-blue-400');
+			expect(badge.getAttribute('title')).toMatch(/not confirmed until it comes back/);
+			expect(screen.queryByText('Completed')).toBeNull();
+		});
+
+		it('reads a run whose machine came back on the requested build as "Updated"', () => {
+			render(
+				<RunStatusBadge status="completed" phase="worker-update" maintenanceOutcome="updated" />,
+			);
+			expect(screen.getByText('Updated').className).toContain('text-emerald-400');
+		});
+
+		it('reads a run whose machine was already current as "Already current"', () => {
+			render(
+				<RunStatusBadge
+					status="completed"
+					phase="worker-update"
+					maintenanceOutcome="already-current"
+				/>,
+			);
+			expect(screen.getByText('Already current')).not.toBeNull();
+		});
+
+		it('reads a run given up on as "Never came back", in red', () => {
+			render(
+				<RunStatusBadge
+					status="failed"
+					phase="worker-update"
+					maintenanceOutcome="never-came-back"
+				/>,
+			);
+			const badge = screen.getByText('Never came back');
+			expect(badge.className).toContain('text-red-400');
+			expect(badge.getAttribute('title')).toMatch(/whether it runs the requested build is unknown/);
+		});
+
+		it('keeps "Failed" for a refused or failed update', () => {
+			render(<RunStatusBadge status="failed" phase="worker-update" maintenanceOutcome="failed" />);
+			expect(screen.getByText('Failed')).not.toBeNull();
+		});
+
+		it('keeps the lifecycle badge when the outcome disagrees with the status, or is unknown', () => {
+			const { rerender } = render(
+				<RunStatusBadge status="failed" phase="worker-update" maintenanceOutcome="restarting" />,
+			);
+			expect(screen.getByText('Failed')).not.toBeNull();
+			rerender(
+				<RunStatusBadge
+					status="completed"
+					phase="worker-update"
+					maintenanceOutcome="quarantined"
+				/>,
+			);
+			expect(screen.getByText('Completed')).not.toBeNull();
+		});
+	});
 });

@@ -720,9 +720,19 @@ for what each step looks like on the host.
 **Each request is a run, in the runs list** (issue #971). Asking a machine to move
 creates one run per machine asked, scoped to that machine's project, which starts,
 is visible in the project's Runs list while it is happening, and settles —
-`completed` for `applied`/`adopted`/`already-current`, `failed` for `declined`/`refused`/
-`failed` carrying the machine's own reason, or `failed` after six hours for a machine
-that never answers (one that answers later corrects the row). So a failed update is
+`completed` for `already-current`, `failed` for `declined`/`refused`/`failed` carrying
+the machine's own reason, or `failed` after six hours for a machine that never answers
+(one that answers later corrects the row). **`applied`/`adopted` do not complete it**
+(issue #1510): the machine sends that report *before* it exits to restart, so it only
+proves the new build was selected. The run stays running and reads **Restarting**
+until a daemon comes back on the requested build — then it completes and reads
+**Updated** — and if none comes back within two minutes it fails and reads **Never
+came back**, saying that whether the machine runs the new build is unknown. That is
+the same two-minute window, and the same words, a fleet rollout uses for the same
+machine, whether or not a rollout asked it. A machine that reconnects on the requested
+build later still corrects both: its run completes, and a rollout line that gave up on
+it reads **Updated**. A machine that comes back on a different build fails the run,
+naming the build it came back on. So a failed update is
 diagnosable where every other failure is, and the history survives: the runs list is
 where you read when a machine was last updated and what happened, after the fact,
 while `swarm workers list` shows only its latest outcome. The run names the machine
@@ -1003,7 +1013,10 @@ included.
 `/workers` carries a readout above the roster whenever one has run: the target, the
 status, the wave size, the halt reason when it halted, and one line per machine with
 its owner, its state (`queued`, `draining`, `signalled`, `verifying`, `done`,
-`current`, `skipped`, `failed`) and whatever that machine itself reported. The button
+`current`, `skipped`, `failed`) and whatever that machine itself reported. A machine
+waiting to come back reads **Restarting** and one that came back reads **Updated**,
+and one the rollout gave up on after it applied reads **Never came back** — the very
+words its update run reads in the Runs list (issue #1510). The button
 always asks for the control plane's own commit, so a machine already on it reads
 **Already current** and was never taken out of the pool, and when every machine is
 already on it the modal says so and no rollout is started. It polls on the

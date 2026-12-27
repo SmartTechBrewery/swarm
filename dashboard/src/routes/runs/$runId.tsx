@@ -83,6 +83,7 @@ import {
 } from '@/lib/run-terminate.js';
 import { trpc, trpcClient } from '@/lib/trpc.js';
 import { parseWorkItemRef, workItemLabel } from '@/lib/work-item.js';
+import { describeWorkerUpdateOutcome } from '@/lib/worker-update-outcomes.js';
 import type {
 	AgentUsage,
 	FailureDiagnosis,
@@ -2136,6 +2137,27 @@ function maintenanceCommandParts(run: RunRow): { workerId: string; target: strin
 function MaintenanceRunningCallout({ run }: { run: RunRow }) {
 	const { target } = maintenanceCommandParts(run);
 	const machine = run.attribution?.workerName ?? run.workerName ?? 'This machine';
+	// Issue #1510 — the machine has answered `applied` and is restarting: the run is
+	// still open because that report is sent before the restart, so it proves the build
+	// was selected and not that the machine came back on it.
+	const restarting = describeWorkerUpdateOutcome(
+		run.maintenanceOutcome === 'restarting' ? run.maintenanceOutcome : null,
+	);
+	if (restarting) {
+		return (
+			<div className="p-4 bg-violet-950/20 border border-violet-900/30 rounded flex items-start gap-3">
+				<Loader2 className="h-5 w-5 text-violet-400 shrink-0 mt-0.5 animate-spin" />
+				<div>
+					<h3 className="text-xs font-semibold text-violet-200">{restarting.label}</h3>
+					<p className="text-xs text-violet-200/70 mt-1">
+						{machine} applied the update to <span className="font-mono">{target}</span> and is
+						restarting. This run is not complete until it comes back on that build; if it does not
+						come back within a couple of minutes, the run is settled as never having come back.
+					</p>
+				</div>
+			</div>
+		);
+	}
 	return (
 		<div className="p-4 bg-violet-950/20 border border-violet-900/30 rounded flex items-start gap-3">
 			<Loader2 className="h-5 w-5 text-violet-400 shrink-0 mt-0.5 animate-spin" />
@@ -2177,11 +2199,19 @@ function MaintenanceRunningCallout({ run }: { run: RunRow }) {
  */
 function MaintenanceFailureCallout({ run, error }: { run: RunRow; error: string }) {
 	const { workerId, target } = maintenanceCommandParts(run);
+	// Issue #1510 — a machine that applied and never came back did not say the update
+	// failed; it went quiet, so the heading names that rather than a failure it never
+	// reported, in the words the Runs list and the Workers screen use for it.
+	const neverCameBack = describeWorkerUpdateOutcome(
+		run.maintenanceOutcome === 'never-came-back' ? run.maintenanceOutcome : null,
+	);
 	return (
 		<div className="p-4 bg-red-950/20 border border-red-900/30 rounded flex items-start gap-3">
 			<AlertTriangle className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
 			<div>
-				<h3 className="text-xs font-semibold text-red-200">Update failed</h3>
+				<h3 className="text-xs font-semibold text-red-200">
+					{neverCameBack?.label ?? 'Update failed'}
+				</h3>
 				<p className="text-xs text-red-400/80 mt-1 font-mono whitespace-pre-wrap">
 					{normalizeRunError(error)}
 				</p>
@@ -2506,6 +2536,7 @@ export function RunDetailHeader({ run, project }: RunDetailHeaderProps) {
 						reviewCapSpent={run.reviewCapSpent}
 						reviewCapStop={run.reviewCapStop}
 						resolveProblemOutcome={run.resolveProblemOutcome}
+						maintenanceOutcome={run.maintenanceOutcome}
 						className="text-sm px-3 py-1"
 					/>
 				</div>
@@ -2785,6 +2816,7 @@ function RunOverview({ run, project }: RunOverviewProps) {
 								reviewCapSpent={run.reviewCapSpent}
 								reviewCapStop={run.reviewCapStop}
 								resolveProblemOutcome={run.resolveProblemOutcome}
+								maintenanceOutcome={run.maintenanceOutcome}
 							/>
 						</span>
 					</div>

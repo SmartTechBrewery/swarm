@@ -48,6 +48,7 @@ import {
 	hasRunForTask,
 	hasUpdatedHeadChecksRerun,
 	type ListRunsFilter,
+	listOverdueRestartingWorkerUpdateRuns,
 	listParkedApprovalsAtMergeHead,
 	listResolveProblemAttempts,
 	listResolveProblemAttemptsForHolders,
@@ -56,6 +57,7 @@ import {
 	listRunsFromDb,
 	listSnapshotRunsForProject,
 	listTaskActivitySince,
+	listWorkerUpdateRunsAwaitingComeBack,
 	MAX_RUN_OUTPUT_BYTES,
 	markReviewRunSuperseded,
 	markRunUserTerminated,
@@ -65,6 +67,7 @@ import {
 	recordRunPreservedWorker,
 	recordRunTransportLostWorker,
 	resetRunToRunning,
+	settleWorkerUpdateComeBack,
 	settleWorkerUpdateRun,
 	storeRunLogs,
 	supersedeWorkerUpdateRun,
@@ -3063,23 +3066,46 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 		});
 
 		describe('settleWorkerUpdateRun', () => {
-			it.each([
-				['applied', 'completed'],
-				// A peer on the same machine did the fetch and this daemon restarted onto what
-				// it landed (issue #973): the machine this run names ends up on the build it
-				// was asked for, which is the same success.
-				['adopted', 'completed'],
-				['already-current', 'completed'],
-			] as const)('completes the run for a reported %s', async (reported, expected) => {
-				const { runId } = await seedUpdateRun(`settle-${reported}`);
+			// Nothing restarted, so there is nothing to come back from: it completes at once.
+			it('completes the run for a reported already-current', async () => {
+				const { runId } = await seedUpdateRun('settle-already-current');
 
-				expect(await settleWorkerUpdateRun(REQUEST_ID, reported, 'All good.')).toBe(true);
+				expect(await settleWorkerUpdateRun(REQUEST_ID, 'already-current', 'All good.')).toBe(true);
 
 				const row = await getRunByIdFromDb(runId);
-				expect(row?.status).toBe(expected);
+				expect(row?.status).toBe('completed');
+				expect(row?.maintenanceOutcome).toBe('already-current');
 				expect(row?.error).toBeNull();
 				expect(row?.completedAt).toBeInstanceOf(Date);
 				expect(row?.durationMs).toBeGreaterThanOrEqual(0);
+			});
+
+			// Issue #1510 — the daemon reports these before it exits to restart, so they
+			// prove the build was selected and not that the machine came back on it. `adopted`
+			// is the same restart onto what a peer fetched (issue #973).
+			it.each([
+				'applied',
+				'adopted',
+			] as const)('leaves the run running as restarting for a reported %s', async (reported) => {
+				const { runId } = await seedUpdateRun(`settle-${reported}`);
+				const reportedAt = new Date('2026-12-27T10:00:00Z');
+
+				expect(
+					await settleWorkerUpdateRun(REQUEST_ID, reported, 'Applied.', getDb(), {
+						reportedAt,
+						previousCommit: 'aaaaaaa',
+					}),
+				).toBe(true);
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row).toMatchObject({
+					status: 'running',
+					error: null,
+					completedAt: null,
+					maintenanceOutcome: 'restarting',
+					maintenanceReportedAt: reportedAt,
+					maintenancePreviousCommit: 'aaaaaaa',
+				});
 			});
 
 			// `declined` fails rather than completes on purpose: a `completed` row would say
@@ -3098,13 +3124,32 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 				expect(row?.error).toBe('The install root is dirty.');
 			});
 
-			it('is idempotent on a duplicate report', async () => {
+			it('is idempotent on a duplicate report, keeping the first report’s instant', async () => {
 				const { runId } = await seedUpdateRun('settle-duplicate');
+				const first = new Date('2026-12-27T10:00:00Z');
+				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.', getDb(), {
+					reportedAt: first,
+					previousCommit: null,
+				});
+
+				expect(await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.')).toBe(true);
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('running');
+				expect(row?.maintenanceReportedAt).toEqual(first);
+			});
+
+			// A restart report must never reopen a run the come-back already settled.
+			it('does not reopen a run the come-back has already settled', async () => {
+				const { runId } = await seedUpdateRun('settle-after-come-back');
 				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
+				await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' });
 
 				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
 
-				expect((await getRunByIdFromDb(runId))?.status).toBe('completed');
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('completed');
+				expect(row?.maintenanceOutcome).toBe('updated');
 			});
 
 			// Unguarded on the current status, and this is why: the machine's answer is
@@ -3120,10 +3165,26 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 				await failStaleRunningRuns(60 * 60 * 1000, 0, 'reconciled as stale');
 				expect((await getRunByIdFromDb(runId))?.status).toBe('failed');
 
-				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
+				await settleWorkerUpdateRun(REQUEST_ID, 'already-current', 'Already current.');
 
 				const row = await getRunByIdFromDb(runId);
 				expect(row?.status).toBe('completed');
+				expect(row?.error).toBeNull();
+			});
+
+			it('reopens a reaped run as restarting when the machine reports it applied', async () => {
+				const { runId } = await seedUpdateRun('settle-reaped-applied');
+				await getDb()
+					.update(runs)
+					.set({ startedAt: new Date(Date.now() - WORKER_UPDATE_RUN_TIMEOUT_MS - 60_000) })
+					.where(eq(runs.id, runId));
+				await failStaleRunningRuns(60 * 60 * 1000, 0, 'reconciled as stale');
+
+				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('running');
+				expect(row?.maintenanceOutcome).toBe('restarting');
 				expect(row?.error).toBeNull();
 			});
 
@@ -3132,10 +3193,123 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 			});
 		});
 
+		// Issue #1510 — the run of a machine that applied is settled by what became of it.
+		describe('the come-back', () => {
+			const REPORTED_AT = new Date('2026-12-27T10:00:00Z');
+
+			async function seedRestarting(label: string) {
+				const seeded = await seedUpdateRun(label);
+				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.', getDb(), {
+					reportedAt: REPORTED_AT,
+					previousCommit: 'aaaaaaa',
+				});
+				return seeded;
+			}
+
+			it('completes a restarting run on a come-back, as updated', async () => {
+				const { runId } = await seedRestarting('come-back');
+
+				expect(await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' })).toBe(true);
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('completed');
+				expect(row?.maintenanceOutcome).toBe('updated');
+				expect(row?.error).toBeNull();
+				expect(row?.completedAt).toBeInstanceOf(Date);
+			});
+
+			it('gives up on a restarting run by its request, and only once', async () => {
+				const { runId } = await seedRestarting('never-came-back');
+
+				expect(
+					await settleWorkerUpdateComeBack(
+						{ requestId: REQUEST_ID },
+						{ outcome: 'never-came-back', error: 'never came back' },
+					),
+				).toBe(true);
+				expect(
+					await settleWorkerUpdateComeBack(
+						{ requestId: REQUEST_ID },
+						{ outcome: 'never-came-back', error: 'again' },
+					),
+				).toBe(false);
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('failed');
+				expect(row?.maintenanceOutcome).toBe('never-came-back');
+				expect(row?.error).toBe('never came back');
+			});
+
+			// The late come-back: the failure is no longer true, so it is corrected.
+			it('corrects a run given up on when the machine comes back later', async () => {
+				const { runId } = await seedRestarting('came-back-late');
+				await settleWorkerUpdateComeBack(
+					{ runId },
+					{ outcome: 'never-came-back', error: 'never came back' },
+				);
+
+				expect(await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' })).toBe(true);
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('completed');
+				expect(row?.maintenanceOutcome).toBe('updated');
+				expect(row?.error).toBeNull();
+			});
+
+			it('never lets a give-up overwrite a run that came back', async () => {
+				const { runId } = await seedRestarting('give-up-after-come-back');
+				await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' });
+
+				expect(
+					await settleWorkerUpdateComeBack(
+						{ runId },
+						{ outcome: 'never-came-back', error: 'never came back' },
+					),
+				).toBe(false);
+				expect((await getRunByIdFromDb(runId))?.status).toBe('completed');
+			});
+
+			it('never settles a run whose machine has not answered, or refused', async () => {
+				const { runId } = await seedUpdateRun('not-answered');
+				expect(await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' })).toBe(false);
+
+				await settleWorkerUpdateRun(REQUEST_ID, 'refused', 'The install root is dirty.');
+				expect(await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' })).toBe(false);
+				expect((await getRunByIdFromDb(runId))?.maintenanceOutcome).toBe('failed');
+			});
+
+			it('lists the machine’s runs a reconnect could settle', async () => {
+				const { runId, workerId } = await seedRestarting('awaiting');
+
+				expect((await listWorkerUpdateRunsAwaitingComeBack(workerId)).map((run) => run.id)).toEqual(
+					[runId],
+				);
+
+				await settleWorkerUpdateComeBack({ runId }, { outcome: 'never-came-back', error: 'x' });
+				expect((await listWorkerUpdateRunsAwaitingComeBack(workerId)).map((run) => run.id)).toEqual(
+					[runId],
+				);
+
+				await settleWorkerUpdateComeBack({ runId }, { outcome: 'updated' });
+				expect(await listWorkerUpdateRunsAwaitingComeBack(workerId)).toEqual([]);
+			});
+
+			it('lists only runs reported before the cut-off as overdue', async () => {
+				const { runId } = await seedRestarting('overdue');
+
+				expect(await listOverdueRestartingWorkerUpdateRuns(REPORTED_AT)).toEqual([]);
+				expect(
+					(await listOverdueRestartingWorkerUpdateRuns(new Date(REPORTED_AT.getTime() + 1))).map(
+						(run) => run.id,
+					),
+				).toEqual([runId]);
+			});
+		});
+
 		describe('supersedeWorkerUpdateRun', () => {
 			it('fails only the still-running update run of that machine', async () => {
 				const { runId: settledRun, workerId, ownerUserId } = await seedUpdateRun('supersede');
-				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
+				await settleWorkerUpdateRun(REQUEST_ID, 'already-current', 'Already current.');
 				const liveRun = await createWorkerUpdateRun({
 					projectId: PROJECT_ID,
 					workerId,
@@ -3151,6 +3325,19 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('runsRepository (integrati
 				expect((await getRunByIdFromDb(liveRun))?.error).toContain('v3');
 				// A settled run is a record of what happened and is never rewritten.
 				expect((await getRunByIdFromDb(settledRun))?.status).toBe('completed');
+			});
+
+			// Issue #1510 — a machine that applied has answered its request; a later request
+			// does not change what became of it, so the come-back still decides that run.
+			it('leaves a run whose machine applied and is restarting alone', async () => {
+				const { runId, workerId } = await seedUpdateRun('supersede-restarting');
+				await settleWorkerUpdateRun(REQUEST_ID, 'applied', 'Applied.');
+
+				await supersedeWorkerUpdateRun(workerId, 'v3');
+
+				const row = await getRunByIdFromDb(runId);
+				expect(row?.status).toBe('running');
+				expect(row?.maintenanceOutcome).toBe('restarting');
 			});
 
 			it('leaves another machine’s running update run alone', async () => {

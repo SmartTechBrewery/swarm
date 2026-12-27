@@ -306,6 +306,6 @@ describe('/workers carries the installation rollout readout (issue #1025)', () =
 		renderScreen(<WorkersRouteComponent />);
 
 		expect(await screen.findByText('Installation fleet update')).toBeDefined();
-		expect(screen.getByText('Verifying')).toBeDefined();
+		expect(screen.getByText('Restarting')).toBeDefined();
 	});
 });

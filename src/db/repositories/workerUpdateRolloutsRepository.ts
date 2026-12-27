@@ -554,6 +554,52 @@ export async function advanceUnderRolloutLock<T>(
 	});
 }
 
+/**
+ * Correct the members a rollout gave up on for a request whose machine has since come
+ * back on the new build (issue #1510): every member of every rollout that signalled
+ * `requestId` and still reads `failed` with `abandonedMessage` is rewritten with
+ * `patch`.
+ *
+ * Each rollout's row is taken `FOR UPDATE` first, the lock every advance takes, so the
+ * correction never interleaves with a pass deciding over the same member list. The
+ * `state`/`message` guard is repeated in the write itself, so a member an advance
+ * settled differently in the meantime is left alone. Returns how many were corrected.
+ */
+export async function reviseAbandonedMembers(
+	requestId: string,
+	abandonedMessage: string,
+	patch: MemberPatch,
+): Promise<number> {
+	return await getDb().transaction(async (tx) => {
+		const abandoned = and(
+			eq(workerUpdateRolloutMembers.requestId, requestId),
+			eq(workerUpdateRolloutMembers.state, 'failed'),
+			eq(workerUpdateRolloutMembers.message, abandonedMessage),
+		);
+		const holders = await tx
+			.select({ rolloutId: workerUpdateRolloutMembers.rolloutId })
+			.from(workerUpdateRolloutMembers)
+			.where(abandoned);
+		if (holders.length === 0) return 0;
+		await tx
+			.select({ id: workerUpdateRollouts.id })
+			.from(workerUpdateRollouts)
+			.where(
+				inArray(
+					workerUpdateRollouts.id,
+					holders.map((holder) => holder.rolloutId),
+				),
+			)
+			.for('update');
+		const revised = await tx
+			.update(workerUpdateRolloutMembers)
+			.set(patch)
+			.where(abandoned)
+			.returning({ workerId: workerUpdateRolloutMembers.workerId });
+		return revised.length;
+	});
+}
+
 /** This rollout's members in its own order, on whichever connection the caller is using. */
 async function readMembers(
 	db: Pick<ReturnType<typeof getDb>, 'select'>,

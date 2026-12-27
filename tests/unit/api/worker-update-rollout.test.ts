@@ -54,6 +54,11 @@ const { getLiveSessionForWorker, getRetainedSessionForWorker } = vi.hoisted(() =
 }));
 const { deriveWorkerRunState } = vi.hoisted(() => ({ deriveWorkerRunState: vi.fn() }));
 const { fanOutWorkerUpdate } = vi.hoisted(() => ({ fanOutWorkerUpdate: vi.fn() }));
+// The run behind a member the rollout gives up on (issue #1510) — only *that* the
+// verdict is carried to it is this module's business; the write is the repository's.
+const { settleWorkerUpdateComeBack } = vi.hoisted(() => ({
+	settleWorkerUpdateComeBack: vi.fn(),
+}));
 
 vi.mock('@/db/repositories/workerUpdateRolloutsRepository.js', () => ({
 	advanceUnderRolloutLock,
@@ -79,6 +84,7 @@ vi.mock('@/identity/worker-session-service.js', () => ({
 }));
 vi.mock('@/identity/worker-enrollment-service.js', () => ({ deriveWorkerRunState }));
 vi.mock('@/api/worker-update-fanout.js', () => ({ fanOutWorkerUpdate }));
+vi.mock('@/db/repositories/runsRepository.js', () => ({ settleWorkerUpdateComeBack }));
 
 import {
 	advanceRollout,
@@ -279,9 +285,11 @@ beforeEach(() => {
 		getLiveSessionForWorker,
 		deriveWorkerRunState,
 		fanOutWorkerUpdate,
+		settleWorkerUpdateComeBack,
 	]) {
 		mock.mockReset();
 	}
+	settleWorkerUpdateComeBack.mockResolvedValue(true);
 	findAnyInProgressOwnerRollout.mockResolvedValue(undefined);
 	findInProgressInstallationRollout.mockResolvedValue(undefined);
 	findInProgressRolloutForOwner.mockResolvedValue(undefined);
@@ -1191,6 +1199,53 @@ describe('advanceRollout — verifying that a machine came back on the new build
 		expect(view?.members[1].state).toBe('signalled');
 		expect(view?.rollout.status).toBe('in_progress');
 		expect(view?.rollout.haltReason).toBeNull();
+	});
+
+	// Issue #1510 — the run behind the member was still `running` as restarting, and the
+	// rollout giving up is the moment it stops being true; the run says so in the same
+	// words, so the Runs list and the Workers screen tell one story.
+	it('carries the give-up to the run of the request the machine applied', async () => {
+		givenRollout(makeRollout(), [verifying({ requestId: REQUEST_A })]);
+		givenWorkers(reported(WORKER_A, 'applied'));
+		vi.setSystemTime(new Date('2026-09-13T13:00:00Z'));
+
+		await advanceRollout(ROLLOUT_ID);
+
+		expect(settleWorkerUpdateComeBack).toHaveBeenCalledWith(
+			{ requestId: REQUEST_A },
+			{
+				outcome: 'never-came-back',
+				error: expect.stringContaining('applied the update and never came back within 2 minutes'),
+			},
+		);
+	});
+
+	// A machine that went quiet before it ever answered has no restarting run to give up
+	// on — its run is still waiting on the report, which the withdrawn request settles.
+	it('does not touch the run of a machine that never answered', async () => {
+		givenRollout(makeRollout(), [
+			makeMember(WORKER_A, 0, { state: 'signalled', requestId: REQUEST_A, signalledAt: NOW }),
+		]);
+		givenWorkers(
+			makeWorker(WORKER_A, {
+				update: {
+					requestId: REQUEST_A,
+					target: 'v2',
+					requestedAt: NOW,
+					requestedByUserId: REQUESTER_ID,
+					status: null,
+					message: null,
+					reportedAt: null,
+				},
+			}),
+		);
+		getLiveSessionForWorker.mockResolvedValue(undefined);
+		getRetainedSessionForWorker.mockResolvedValue({ fencingToken: 1, lastHeartbeatAt: NOW });
+		vi.setSystemTime(new Date('2026-09-13T13:00:00Z'));
+
+		await advanceRollout(ROLLOUT_ID);
+
+		expect(settleWorkerUpdateComeBack).not.toHaveBeenCalled();
 	});
 
 	// Nothing was reported to withdraw: the machine answered, which is how the member

@@ -101,6 +101,7 @@ export function RunsTable({
 									reviewCapSpent={run.reviewCapSpent}
 									reviewCapStop={run.reviewCapStop}
 									resolveProblemOutcome={run.resolveProblemOutcome}
+									maintenanceOutcome={run.maintenanceOutcome}
 									className="shrink-0"
 								/>
 							</div>
@@ -245,6 +246,7 @@ export function RunsTable({
 										reviewCapSpent={run.reviewCapSpent}
 										reviewCapStop={run.reviewCapStop}
 										resolveProblemOutcome={run.resolveProblemOutcome}
+										maintenanceOutcome={run.maintenanceOutcome}
 									/>
 								</td>
 								<td className="px-2 py-3 text-sm text-zinc-400">

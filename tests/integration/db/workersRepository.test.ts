@@ -833,16 +833,41 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('workersRepository (integr
 				const id = await freshWorker('ada-run-report');
 				await requestWorkerUpdate(id, REQUEST_ID, 'main', adaId);
 
-				await recordWorkerUpdateReport(id, REQUEST_ID, 'applied', 'Applied.');
+				await recordWorkerUpdateReport(id, REQUEST_ID, 'already-current', 'Already current.');
 
 				const [run] = await updateRunsFor(id);
 				expect(run).toMatchObject({
 					status: 'completed',
 					error: null,
 					maintenanceTarget: 'main',
+					maintenanceOutcome: 'already-current',
 					workerId: id,
 				});
 				expect(run.completedAt).toBeInstanceOf(Date);
+			});
+
+			// Issue #1510 — `applied` is sent before the daemon restarts, so the run waits for
+			// the come-back, stamped with the same instant the worker row records and the
+			// build the reporting daemon had declared — the one it is moving off.
+			it('leaves the run restarting on an applied report, with the instant and the old build', async () => {
+				const id = await freshWorker('ada-run-applied');
+				await getDb()
+					.update(workers)
+					.set({ buildCommit: 'aaaaaaa', buildDirty: false })
+					.where(eq(workers.id, id));
+				await requestWorkerUpdate(id, REQUEST_ID, 'main', adaId);
+
+				const worker = await recordWorkerUpdateReport(id, REQUEST_ID, 'applied', 'Applied.');
+
+				const [run] = await updateRunsFor(id);
+				expect(run).toMatchObject({
+					status: 'running',
+					error: null,
+					completedAt: null,
+					maintenanceOutcome: 'restarting',
+					maintenancePreviousCommit: 'aaaaaaa',
+				});
+				expect(run.maintenanceReportedAt).toEqual(worker?.update?.reportedAt);
 			});
 
 			// The report is authoritative for the request it names, so the run is settled
@@ -964,7 +989,7 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)('workersRepository (integr
 			it('goes on naming its machine after that machine is removed', async () => {
 				const id = await freshWorker('ada-run-retired');
 				await requestWorkerUpdate(id, REQUEST_ID, 'main', adaId);
-				await recordWorkerUpdateReport(id, REQUEST_ID, 'applied', 'Applied.');
+				await recordWorkerUpdateReport(id, REQUEST_ID, 'already-current', 'Already current.');
 
 				expect(await removeWorker(id)).toBe(true);
 

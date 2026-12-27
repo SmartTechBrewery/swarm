@@ -576,6 +576,16 @@ export interface RunRow {
 	 * `maintenance_request_id` column (issue #971). Null for a pipeline run.
 	 */
 	maintenanceRequestId: string | null;
+	/**
+	 * What became of a maintenance run's request — mirrors the `maintenance_outcome`
+	 * column (issue #1510): `restarting` while a machine that applied has not come back,
+	 * `updated` once it did on the requested build, `already-current`,
+	 * `never-came-back`, or `failed`. `null` until the machine answers, and for a
+	 * pipeline run. A plain `string`: `@/lib/worker-update-outcomes.js` describes the
+	 * words this build knows and leaves the rest to the lifecycle status. Optional, so
+	 * a run from an older control plane still reads.
+	 */
+	maintenanceOutcome?: string | null;
 	workItemId: string | null;
 	workItemTitle: string | null;
 	workItemUrl: string | null;

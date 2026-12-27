@@ -1,5 +1,6 @@
 import { Badge } from '@/components/ui/badge.js';
 import {
+	describeRolloutMember,
 	describeRolloutMemberState,
 	tallyRolloutMemberStates,
 } from '@/lib/worker-rollout-states.js';
@@ -83,7 +84,7 @@ export function RolloutMemberList({
  * since that is the machine's own verdict rather than the rollout's.
  */
 function RolloutMemberRow({ member, framed }: { member: WorkerRolloutMember; framed: boolean }) {
-	const state = describeRolloutMemberState(member.state);
+	const state = describeRolloutMember(member);
 	const detail = memberDetail(member);
 
 	return (

@@ -911,7 +911,8 @@ export async function adoptOutstandingWorkerUpdateRequest(
 
 /**
  * Record what a machine reported became of a requested update, and stop treating
- * that request as outstanding (issue #933).
+ * that request as outstanding (issue #933). A restart report leaves the request's run
+ * `running` until the machine comes back (issue #1510, {@link settleWorkerUpdateRun}).
  *
  * The `update_request_id` match is the whole point of the `WHERE`: a report is only
  * ever the answer to the request it names, so one arriving for a request an operator
@@ -938,17 +939,29 @@ export async function recordWorkerUpdateReport(
 	message: string,
 ): Promise<Worker | undefined> {
 	return await getDb().transaction(async (tx) => {
+		// Read before the write so the run records the build the reporting daemon
+		// declared — the one a restart is moving *off* (issue #1510). One instant for
+		// both rows, so the run's come-back window and the rollout's start together.
+		const [before] = await tx
+			.select({ buildCommit: workers.buildCommit })
+			.from(workers)
+			.where(eq(workers.id, id))
+			.limit(1);
+		const reportedAt = new Date();
 		const [updatedRow] = await tx
 			.update(workers)
 			.set({
 				updateRequestId: null,
 				updateStatus: status,
 				updateMessage: message,
-				updateReportedAt: new Date(),
+				updateReportedAt: reportedAt,
 			})
 			.where(and(eq(workers.id, id), eq(workers.updateRequestId, requestId)))
 			.returning();
-		await settleWorkerUpdateRun(requestId, status, message, tx);
+		await settleWorkerUpdateRun(requestId, status, message, tx, {
+			reportedAt,
+			previousCommit: before?.buildCommit ?? null,
+		});
 		return updatedRow ? rowToWorker(updatedRow) : undefined;
 	});
 }

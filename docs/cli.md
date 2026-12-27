@@ -988,7 +988,9 @@ unchanged.
   prints the whole member table: `queued` (not reached yet, still in the pool),
   `draining` (out of the pool, waiting to go idle — draining never interrupts a
   run), `signalled` (asked, awaiting its report), `verifying` (it applied; waiting
-  for a daemon on the new build to take a lease after its report), `done`, `current`
+  for a daemon on the new build to take a lease after its report — the dashboard
+  calls it **Restarting**, the word the machine's update run reads in the Runs list),
+  `done` (the dashboard's **Updated**), `current`
   (already on `<ref>` when the rollout reached it, so never drained or asked — issue
   #1146), `skipped`
   (settled without being moved — the rollout halted first, another session
