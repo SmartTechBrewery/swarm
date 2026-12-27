@@ -404,20 +404,39 @@ export async function supersedeWorkerUpdateRun(
 				eq(runs.kind, WORKER_UPDATE_RUN_KIND),
 				eq(runs.workerId, workerId),
 				eq(runs.status, 'running'),
+				// A run still `running` because its machine applied and is restarting has
+				// been answered (issue #1510): what became of *that* request is decided by
+				// the come-back, which a later request does not change.
+				isNull(runs.maintenanceOutcome),
 			),
 		);
 }
 
 /**
+ * What the control plane knew about a machine when it reported a restart (issue
+ * #1510): when the report landed, and the commit it was moving off — the two facts a
+ * later come-back is judged against. Omitted, the report is stamped now with no
+ * previous commit.
+ */
+export interface WorkerUpdateReportContext {
+	reportedAt: Date;
+	previousCommit: string | null;
+}
+
+/**
  * Settle the worker-update run the machine's report answers (issue #971), mapping
- * the machine's own vocabulary onto the run's: `applied`/`adopted`/`already-current`
- * complete it, and `declined`/`refused`/`failed` fail it carrying the machine's prose
- * as the run's `error` — which is where the run detail page already shows a failure.
+ * the machine's own vocabulary onto the run's: `already-current` completes it, and
+ * `declined`/`refused`/`failed` fail it carrying the machine's prose as the run's
+ * `error` — which is where the run detail page already shows a failure.
  *
- * `adopted` completes it for the same reason `applied` does (issue #973): the machine
- * this run names ends up on the build it was asked for. That its peer paid for the
- * fetch is a distinction the *status* carries; it is not a difference in whether the
- * unit of work succeeded.
+ * **`applied` and `adopted` do not complete it** (issue #1510). The daemon reports
+ * them *before* it exits to restart, so all they prove is that the new build was
+ * selected — completing the run on them is what let the Runs list say Completed while
+ * the fleet rollout said the same machine never came back. The run stays `running`
+ * with `maintenance_outcome = 'restarting'`, the instant of the report and the commit
+ * the machine was moving off, and is settled by the come-back — or by giving up on
+ * it — through {@link settleWorkerUpdateComeBack}. Both words restart the daemon, so
+ * the run treats them alike, exactly as a rollout member does (issue #973).
  *
  * `declined` fails rather than completes on purpose, and still does even though
  * issue #975 removed the per-host opt-in that produced it: a machine on a build
@@ -426,32 +445,165 @@ export async function supersedeWorkerUpdateRun(
  * that machine by hand once), and a `completed` row would say the machine moved.
  *
  * Keyed on `maintenance_request_id` alone — unique per run by the partial index —
- * and deliberately **not** guarded on the run's current status. The machine's answer
- * is authoritative for the request it names, so a run this control plane had already
- * given up on (superseded above, or reaped by {@link failStaleRunningRuns} while the
- * machine was offline) is *corrected* rather than left saying something that did not
- * happen. A duplicate report rewrites the same values, so it is idempotent;
- * `started_at` is untouched, so `duration_ms` is recomputed consistently.
+ * and, for a final answer, deliberately **not** guarded on the run's current status.
+ * The machine's answer is authoritative for the request it names, so a run this
+ * control plane had already given up on (superseded above, or reaped by
+ * {@link failStaleRunningRuns} while the machine was offline) is *corrected* rather
+ * than left saying something that did not happen. A restart report is guarded on the
+ * run having no outcome yet: a duplicate is then a no-op, and one arriving after the
+ * come-back was already settled cannot reopen it.
  *
- * Returns whether a run was settled — `false` when the report names a request no run
- * was ever created for (a request recorded before this issue, say).
+ * Returns whether a run exists for the request — `false` when the report names a
+ * request no run was ever created for (a request recorded before issue #971, say).
  */
 export async function settleWorkerUpdateRun(
 	requestId: string,
 	status: WorkerUpdateStatus,
 	message: string,
-	db: RunWriteExecutor = getDb(),
+	db: RunReadWriteExecutor = getDb(),
+	context: WorkerUpdateReportContext = { reportedAt: new Date(), previousCommit: null },
 ): Promise<boolean> {
-	const applied = isRestartingUpdateStatus(status) || status === 'already-current';
+	const ofRequest = and(
+		eq(runs.kind, WORKER_UPDATE_RUN_KIND),
+		eq(runs.maintenanceRequestId, requestId),
+	);
+	if (isRestartingUpdateStatus(status)) {
+		const rows = await db
+			.update(runs)
+			.set({
+				status: 'running',
+				error: null,
+				completedAt: null,
+				durationMs: null,
+				maintenanceOutcome: 'restarting',
+				maintenanceReportedAt: context.reportedAt,
+				maintenancePreviousCommit: context.previousCommit,
+			})
+			.where(and(ofRequest, isNull(runs.maintenanceOutcome)))
+			.returning({ id: runs.id });
+		return rows.length > 0 || (await findWorkerUpdateRunIdByRequestId(requestId, db)) !== undefined;
+	}
+	const current = status === 'already-current';
 	const rows = await db
 		.update(runs)
 		.set({
-			status: applied ? 'completed' : 'failed',
-			error: applied ? null : message,
+			status: current ? 'completed' : 'failed',
+			error: current ? null : message,
 			completedAt: new Date(),
 			durationMs: sql`(EXTRACT(EPOCH FROM (NOW() - ${runs.startedAt})) * 1000)::int`,
+			maintenanceOutcome: current ? 'already-current' : 'failed',
 		})
-		.where(and(eq(runs.kind, WORKER_UPDATE_RUN_KIND), eq(runs.maintenanceRequestId, requestId)))
+		.where(ofRequest)
+		.returning({ id: runs.id });
+	return rows.length > 0;
+}
+
+/**
+ * A worker-update run still waiting on its machine to come back, or one given up on
+ * that a late come-back could still correct (issue #1510) — the columns the come-back
+ * verdict (`../../api/worker-update-come-back.ts`) is decided from.
+ */
+export type WorkerUpdateComeBackRun = Pick<
+	RunRow,
+	| 'id'
+	| 'workerId'
+	| 'status'
+	| 'maintenanceRequestId'
+	| 'maintenanceTarget'
+	| 'maintenanceOutcome'
+	| 'maintenanceReportedAt'
+	| 'maintenancePreviousCommit'
+>;
+
+const COME_BACK_RUN_COLUMNS = {
+	id: runs.id,
+	workerId: runs.workerId,
+	status: runs.status,
+	maintenanceRequestId: runs.maintenanceRequestId,
+	maintenanceTarget: runs.maintenanceTarget,
+	maintenanceOutcome: runs.maintenanceOutcome,
+	maintenanceReportedAt: runs.maintenanceReportedAt,
+	maintenancePreviousCommit: runs.maintenancePreviousCommit,
+};
+
+/** Still `running` after a restart report — the come-back has not been decided yet. */
+function awaitingComeBack(): SQL {
+	return and(
+		eq(runs.kind, WORKER_UPDATE_RUN_KIND),
+		eq(runs.status, 'running'),
+		eq(runs.maintenanceOutcome, 'restarting'),
+	) as SQL;
+}
+
+/** Given up on as never having come back — still correctable by a late come-back. */
+function givenUpOn(): SQL {
+	return and(
+		eq(runs.kind, WORKER_UPDATE_RUN_KIND),
+		eq(runs.status, 'failed'),
+		eq(runs.maintenanceOutcome, 'never-came-back'),
+	) as SQL;
+}
+
+/**
+ * This machine's worker-update runs a reconnect could settle (issue #1510): every one
+ * still waiting on it to come back, and every one given up on as never having come
+ * back, which a come-back on the requested build corrects.
+ */
+export async function listWorkerUpdateRunsAwaitingComeBack(
+	workerId: string,
+): Promise<WorkerUpdateComeBackRun[]> {
+	return await getDb()
+		.select(COME_BACK_RUN_COLUMNS)
+		.from(runs)
+		.where(and(eq(runs.workerId, workerId), or(awaitingComeBack(), givenUpOn())));
+}
+
+/**
+ * Every worker-update run whose machine reported a restart before `reportedBefore`
+ * and has not been seen to come back (issue #1510) — what the periodic sweep gives up
+ * on, whether or not a rollout is waiting on the same machine.
+ */
+export async function listOverdueRestartingWorkerUpdateRuns(
+	reportedBefore: Date,
+): Promise<WorkerUpdateComeBackRun[]> {
+	return await getDb()
+		.select(COME_BACK_RUN_COLUMNS)
+		.from(runs)
+		.where(and(awaitingComeBack(), lt(runs.maintenanceReportedAt, reportedBefore)));
+}
+
+/** How a restart-reported worker-update run ends (issue #1510). */
+export type WorkerUpdateComeBackVerdict =
+	| { outcome: 'updated' }
+	| { outcome: 'never-came-back' | 'failed'; error: string };
+
+/**
+ * Settle a worker-update run whose machine reported a restart (issue #1510), by run
+ * id or by the request it was created for.
+ *
+ * `updated` completes a run still waiting **or** one already given up on — a late
+ * come-back on the requested build is the truth, and keeping the stale failure is
+ * exactly what an operator could not tell apart from a dead machine. The other two
+ * verdicts only settle a run still waiting, so a give-up racing a come-back can never
+ * overwrite it, and a second give-up is a no-op. Returns whether a run was settled.
+ */
+export async function settleWorkerUpdateComeBack(
+	key: { runId: string } | { requestId: string },
+	verdict: WorkerUpdateComeBackVerdict,
+): Promise<boolean> {
+	const which =
+		'runId' in key ? eq(runs.id, key.runId) : eq(runs.maintenanceRequestId, key.requestId);
+	const updated = verdict.outcome === 'updated';
+	const rows = await getDb()
+		.update(runs)
+		.set({
+			status: updated ? 'completed' : 'failed',
+			error: updated ? null : verdict.error,
+			completedAt: new Date(),
+			durationMs: sql`(EXTRACT(EPOCH FROM (NOW() - ${runs.startedAt})) * 1000)::int`,
+			maintenanceOutcome: verdict.outcome,
+		})
+		.where(and(which, updated ? or(awaitingComeBack(), givenUpOn()) : awaitingComeBack()))
 		.returning({ id: runs.id });
 	return rows.length > 0;
 }

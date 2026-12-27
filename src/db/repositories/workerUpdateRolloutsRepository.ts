@@ -554,6 +554,64 @@ export async function advanceUnderRolloutLock<T>(
 	});
 }
 
+/**
+ * Correct the members a rollout gave up on for a request whose machine has since come
+ * back on the new build (issue #1510): every member of every rollout that signalled
+ * `requestId` and still reads `failed` with `abandonedMessage` is rewritten with
+ * `patch`.
+ *
+ * The rollout rows are locked **before** anything is decided, and they are found by
+ * `requestId` alone — not by the give-up itself. That is the ordering guarantee: the
+ * give-up is written inside an advance pass holding that same `FOR UPDATE` lock, and
+ * the pass settles the run on its own connection before it commits, so a come-back
+ * can complete the run while the member's `failed` is still uncommitted. Filtering on
+ * the give-up first would read nothing under READ COMMITTED and return without waiting
+ * for that pass. Locking every rollout that signalled the request instead makes the
+ * correction wait for any pass in flight; the guarded `UPDATE` then takes a fresh
+ * snapshot and sees the give-up it committed. A pass that takes the lock after this
+ * correction reads the come-back's lease itself, so it never gives up in the first
+ * place. Rows are locked in id order so two corrections cannot deadlock each other.
+ *
+ * The `state`/`message` guard lives in the write itself, so a member an advance settled
+ * differently is left alone. Returns how many were corrected.
+ */
+export async function reviseAbandonedMembers(
+	requestId: string,
+	abandonedMessage: string,
+	patch: MemberPatch,
+): Promise<number> {
+	return await getDb().transaction(async (tx) => {
+		const signalled = await tx
+			.selectDistinct({ rolloutId: workerUpdateRolloutMembers.rolloutId })
+			.from(workerUpdateRolloutMembers)
+			.where(eq(workerUpdateRolloutMembers.requestId, requestId));
+		if (signalled.length === 0) return 0;
+		await tx
+			.select({ id: workerUpdateRollouts.id })
+			.from(workerUpdateRollouts)
+			.where(
+				inArray(
+					workerUpdateRollouts.id,
+					signalled.map((holder) => holder.rolloutId),
+				),
+			)
+			.orderBy(asc(workerUpdateRollouts.id))
+			.for('update');
+		const revised = await tx
+			.update(workerUpdateRolloutMembers)
+			.set(patch)
+			.where(
+				and(
+					eq(workerUpdateRolloutMembers.requestId, requestId),
+					eq(workerUpdateRolloutMembers.state, 'failed'),
+					eq(workerUpdateRolloutMembers.message, abandonedMessage),
+				),
+			)
+			.returning({ workerId: workerUpdateRolloutMembers.workerId });
+		return revised.length;
+	});
+}
+
 /** This rollout's members in its own order, on whichever connection the caller is using. */
 async function readMembers(
 	db: Pick<ReturnType<typeof getDb>, 'select'>,

@@ -71,6 +71,7 @@
  * since the former overlaps every one of the latter.
  */
 
+import { settleWorkerUpdateComeBack } from '../db/repositories/runsRepository.js';
 import {
 	advanceUnderRolloutLock,
 	createRollout,
@@ -110,6 +111,11 @@ import {
 	type WorkerUpdateRolloutMember,
 	type WorkerUpdateRolloutScope,
 } from '../identity/worker-update-rollout.js';
+import {
+	NEVER_CAME_BACK_CLAUSE,
+	neverCameBackRunError,
+	WORKER_UPDATE_COME_BACK_WINDOW_MS,
+} from '../identity/worker-update-run.js';
 import { buildIsOnTarget, type WorkerUpdateStatus } from '../lib/build-identity.js';
 import { fanOutWorkerUpdate } from './worker-update-fanout.js';
 
@@ -138,9 +144,13 @@ import { fanOutWorkerUpdate } from './worker-update-fanout.js';
  * apply may take.
  *
  * Coded rather than configurable, like `MAX_FAILED_STARTS` next door: a larger number
- * only lengthens how long one unreachable machine holds a fleet up.
+ * only lengthens how long one unreachable machine holds a fleet up. Since issue #1510
+ * the number lives beside the worker-update run's own vocabulary
+ * (`WORKER_UPDATE_COME_BACK_WINDOW_MS`), because the run gives up on a machine that
+ * applied over exactly the same window — the run and the rollout must settle on the
+ * same fact, not on two clocks.
  */
-const ABANDON_AFTER_MS = 120_000;
+const ABANDON_AFTER_MS = WORKER_UPDATE_COME_BACK_WINDOW_MS;
 
 /** {@link ABANDON_AFTER_MS} in the whole minutes the operator-facing messages name it by. */
 const ABANDON_AFTER_MINUTES = Math.round(ABANDON_AFTER_MS / 60_000);
@@ -486,6 +496,13 @@ interface MemberVerdict {
 	 * be re-pushed to it on its next connection.
 	 */
 	withdrawRequest?: string;
+	/**
+	 * The request whose worker-update run this verdict also settles as never having
+	 * come back (issue #1510) — set only where a machine that applied is given up on,
+	 * so the run stops reading as still restarting at the same instant the member
+	 * reads `failed`, and says so in the same words.
+	 */
+	giveUpRun?: string;
 }
 
 /** The message recorded for a member whose machine went quiet before it ever answered. */
@@ -495,9 +512,7 @@ const SILENT_MESSAGE =
 	'returned it to the dispatch pool';
 
 /** The message recorded for a member whose machine applied and was never heard from again. */
-const NEVER_CAME_BACK_MESSAGE =
-	`applied the update and never came back within ${ABANDON_AFTER_MINUTES} minutes, so the ` +
-	'rollout gave up on it and carried on';
+export const NEVER_CAME_BACK_MESSAGE = `${NEVER_CAME_BACK_CLAUSE}, so the rollout gave up on it and carried on`;
 
 /** The messages only {@link abandonVerdict} records — how a view tells a give-up from an answer. */
 const ABANDON_MESSAGES: ReadonlySet<string> = new Set([SILENT_MESSAGE, NEVER_CAME_BACK_MESSAGE]);
@@ -755,7 +770,10 @@ function decideReportedOutcome(
  * build none of them end up running. So the commit the machine declares at handshake
  * (issue #918) has to have moved as well — and where that cannot be answered (no
  * build declared on one side or the other) the lease stands alone, rather than a
- * member being failed over a fact nobody recorded.
+ * member being failed over a fact nobody recorded. "Moved" is the test, not
+ * `buildIsOnTarget`: a `dirty` or non-prefix-matching build still counts as back. The
+ * machine's worker-update run is decided by this same test (`decideRunComeBack`,
+ * `./worker-update-come-back.ts`, issue #1510), so the two never disagree on one machine.
  *
  * Silence past {@link ABANDON_AFTER_MS} is the third verdict, and it has to be: a
  * machine that cannot start says nothing at all, so waiting for it to speak would wait
@@ -805,8 +823,10 @@ function decideComeBack(
 	}
 	if (now.getTime() - appliedAt.getTime() <= ABANDON_AFTER_MS) return undefined;
 	// Nothing to withdraw: this machine answered, so its request is already settled on
-	// its own row — the member reached `verifying` by reading that answer.
-	return abandonVerdict(NEVER_CAME_BACK_MESSAGE, now, null);
+	// its own row — the member reached `verifying` by reading that answer. Its run is
+	// still waiting on the same come-back, so the give-up is carried to it (issue #1510).
+	const verdict = abandonVerdict(NEVER_CAME_BACK_MESSAGE, now, null);
+	return member.requestId ? { ...verdict, giveUpRun: member.requestId } : verdict;
 }
 
 /**
@@ -1368,6 +1388,12 @@ class AdvancePass {
 		// machine answered in the same instant is left alone by the write's own guard.
 		if (verdict.withdrawRequest) {
 			await withdrawWorkerUpdateRequest(member.workerId, verdict.withdrawRequest);
+		}
+		if (verdict.giveUpRun) {
+			await settleWorkerUpdateComeBack(
+				{ requestId: verdict.giveUpRun },
+				{ outcome: 'never-came-back', error: neverCameBackRunError(this.rollout.target) },
+			);
 		}
 		if (verdict.returnToPool) await this.returnToPool(member);
 		if (verdict.halt) await this.halt(verdict.halt);

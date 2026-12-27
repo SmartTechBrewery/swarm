@@ -155,12 +155,12 @@ describe('InstallationRolloutPanel readout (issue #1025)', () => {
 		renderPanel(<InstallationRolloutPanel />);
 
 		expect(await screen.findByText('ada-laptop')).toBeDefined();
-		expect(screen.getByText('Done')).toBeDefined();
+		expect(screen.getByText('Updated')).toBeDefined();
 		expect(screen.getByText('grace-box')).toBeDefined();
 		expect(screen.getByText('grace@example.com')).toBeDefined();
-		expect(screen.getByText('Verifying')).toBeDefined();
+		expect(screen.getByText('Restarting')).toBeDefined();
 		// The tally, so a fleet reads without counting rows.
-		expect(screen.getByText(/2 machines: 1 Verifying, 1 Done/)).toBeDefined();
+		expect(screen.getByText(/2 machines: 1 Restarting, 1 Updated/)).toBeDefined();
 	});
 
 	it('reads a machine the rollout could not move as skipped, with its own reason', async () => {

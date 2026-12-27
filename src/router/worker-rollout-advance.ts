@@ -61,6 +61,12 @@
  * this timer because it is the control plane's rollout timer, and every rule about it
  * lives in that module, exactly as every rule about advancing lives in the policy.
  *
+ * Since issue #1510 the same three triggers also settle **worker-update runs** on the
+ * machine coming back (`../api/worker-update-come-back.ts`): a run whose machine
+ * reported `applied` stays running until then, and that question is the rollout's
+ * come-back question asked of one request — so the handshake confirms it, and the tick
+ * gives up on a machine that never returned, whether or not any rollout named it.
+ *
  * It lives in `src/router/` rather than beside the policy it drives, for the reason
  * `./worker-update-dispatch.ts` already gives: this is the process that holds worker
  * sockets and serves the delivery routes, so it is where the events are — and it
@@ -69,6 +75,10 @@
  */
 
 import { followInstallationVersionIfDue } from '../api/worker-follow-installation.js';
+import {
+	confirmWorkerUpdateComeBack,
+	giveUpOnSilentWorkerUpdates,
+} from '../api/worker-update-come-back.js';
 import { advanceRollout } from '../api/worker-update-rollout.js';
 import {
 	findAdvanceableInstallationRollout,
@@ -179,8 +189,18 @@ export async function advanceRolloutForWorker(workerId: string): Promise<boolean
  * event, or the tick below, re-decides the whole thing from durable state. And it
  * costs it to the one rollout that missed it — the loop above catches per rollout,
  * so this outer catch is left only whatever failed before the list was read.
+ *
+ * It settles this machine's worker-update runs on the same event, and independently
+ * of the rollout (issue #1510): a run requested for this machine alone has no rollout
+ * to be advanced, and a rollout failing must not keep a run from completing.
  */
 export function advanceWorkerRollout(workerId: string): void {
+	void confirmWorkerUpdateComeBack(workerId).catch((err) => {
+		logger.warn('worker update: could not settle this worker’s update runs on its return', {
+			workerId,
+			error: describeError(err),
+		});
+	});
 	void advanceRolloutForWorker(workerId).catch((err) => {
 		logger.warn('fleet update: could not advance the rollout this worker belongs to', {
 			workerId,
@@ -236,7 +256,10 @@ export async function advanceRolloutsInProgress(): Promise<void> {
  * set of callers behind the same row locks, so a tick arriving while one is still
  * running is skipped rather than stacked. Each sweep advances first and then decides
  * whether to follow the installation version (issue #1284), under the same guard, so
- * the decision reads the rollouts this tick has just moved. The timer is `unref`'d like the
+ * the decision reads the rollouts this tick has just moved. In between it gives up on
+ * the worker-update runs whose machine never came back (issue #1510) — after the
+ * advance, so a rollout that gives up on the same machine this tick carries its own
+ * verdict to the run first. The timer is `unref`'d like the
  * dispatcher's own intervals, so it never by itself keeps the process alive.
  */
 export function startRolloutAdvanceTicker(): { close: () => void } {
@@ -246,6 +269,7 @@ export function startRolloutAdvanceTicker(): { close: () => void } {
 		if (sweeping) return;
 		sweeping = true;
 		void advanceRolloutsInProgress()
+			.then(() => giveUpOnSilentWorkerUpdates())
 			.then(() => followInstallationVersionIfDue(startedAt))
 			.finally(() => {
 				sweeping = false;

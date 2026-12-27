@@ -488,6 +488,12 @@ export interface WorkerRolloutMember {
 	outcome: string | null;
 	/** The machine's own words, verbatim; `null` when it gave none. */
 	message: string | null;
+	/**
+	 * Whether the rollout gave up on this machine rather than heard it answer badly
+	 * (issue #1064) — `RolloutMemberView.abandoned`. Optional: an older control plane
+	 * does not send it, and then no member reads as given up on.
+	 */
+	abandoned?: boolean;
 	/** ISO 8601 — when the machine was asked to move; `null` until its wave came up. */
 	signalledAt: string | null;
 	/** ISO 8601 — when the rollout finished with it; `null` while it is still unsettled. */

@@ -1,4 +1,5 @@
 import type { BadgeTone } from '@/components/ui/badge.js';
+import { describeWorkerUpdateOutcome, isRestartingReport } from './worker-update-outcomes.js';
 
 /**
  * A staged fleet update's two vocabularies as **data** (issue #1025) — where one
@@ -53,15 +54,19 @@ const MEMBER_STATES: Record<string, RolloutMemberStateCopy> = {
 		tone: 'neutral',
 		description: 'Idle and asked to move — waiting for the machine’s own report.',
 	},
+	// The run behind this member reads the same words while it waits (issue #1510):
+	// both are the same fact, so neither may call it done before the other does.
 	verifying: {
-		label: 'Verifying',
+		label: 'Restarting',
 		tone: 'neutral',
-		description: 'It reported the update applied; waiting for it to come back on the new build.',
+		description:
+			'It applied the update and is restarting — not confirmed until it comes back on the requested build.',
 	},
 	done: {
-		label: 'Done',
+		label: 'Updated',
 		tone: 'positive',
-		description: 'It came back on the new build, and is back in the dispatch pool.',
+		description:
+			'It came back on the requested build — or was already on it — and is back in the dispatch pool.',
 	},
 	// Already on the target when the rollout reached it (issue #1146), so it was never
 	// taken out of the pool at all — a different fact from `done`, which restarted.
@@ -105,6 +110,29 @@ export function describeRolloutMemberState(state: string): RolloutMemberStateCop
 			description: 'This control plane reported a state this dashboard does not know.',
 		}
 	);
+}
+
+/**
+ * One member's badge — its state's copy, made specific where the member's own record
+ * says more than its state does (issue #1510), so the Workers screen and the run
+ * behind the member read the same: a `done` member that reported `already-current`
+ * was never restarted, and a `failed` one the rollout gave up on after it reported a
+ * restart is the run's **Never came back**, not a machine that said the build broke.
+ */
+export function describeRolloutMember(member: {
+	state: string;
+	outcome: string | null;
+	abandoned?: boolean;
+}): RolloutMemberStateCopy {
+	const copy = describeRolloutMemberState(member.state);
+	if (member.state === 'done' && member.outcome === 'already-current') {
+		const current = describeWorkerUpdateOutcome('already-current');
+		return current ? { ...copy, label: current.label } : copy;
+	}
+	if (member.state === 'failed' && member.abandoned && isRestartingReport(member.outcome)) {
+		return describeWorkerUpdateOutcome('never-came-back') ?? copy;
+	}
+	return copy;
 }
 
 /** What the rollout as a whole is doing. */

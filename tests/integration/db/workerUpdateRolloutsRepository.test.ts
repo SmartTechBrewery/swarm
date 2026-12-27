@@ -16,6 +16,8 @@ import {
 	listAdvanceableRollouts,
 	listAdvanceableRolloutsForOwner,
 	listInstallationRollouts,
+	readRollout,
+	reviseAbandonedMembers,
 } from '../../../src/db/repositories/workerUpdateRolloutsRepository.js';
 import type {
 	WorkerUpdateRolloutMemberState,
@@ -449,6 +451,123 @@ describe.skipIf(!process.env.SWARM_TEST_DB_AVAILABLE)(
 				await givenRollout(adaId, adaWorkerId, 'halted', ['failed'], 'owner', 'v1.6.0');
 
 				expect(await listInstallationRollouts()).toEqual([]);
+			});
+		});
+
+		// Issue #1510 — a machine the rollout gave up on that came back on the new build
+		// later must not keep reading as failed.
+		describe('reviseAbandonedMembers', () => {
+			const REQUEST_ID = '55555555-5555-4555-8555-555555555555';
+			const GAVE_UP = 'applied the update and never came back';
+			const SETTLED_AT = new Date('2026-12-27T10:10:00Z');
+
+			async function givenAbandoned(message: string, requestId = REQUEST_ID): Promise<string> {
+				const created = await createRollout({
+					requestedByUserId: adaId,
+					scope: 'owner',
+					target: 'main',
+					waveSize: 1,
+					workerIds: [adaWorkerId],
+				});
+				await advanceUnderRolloutLock(created.rollout.id, async (_loaded, write) => {
+					await write.setMember(adaWorkerId, {
+						state: 'failed',
+						requestId,
+						outcome: 'applied',
+						message,
+					});
+					await write.setStatus('completed');
+				});
+				return created.rollout.id;
+			}
+
+			it('rewrites the member given up on for that request', async () => {
+				const rolloutId = await givenAbandoned(GAVE_UP);
+
+				expect(
+					await reviseAbandonedMembers(REQUEST_ID, GAVE_UP, {
+						state: 'done',
+						message: 'came back late',
+						settledAt: SETTLED_AT,
+					}),
+				).toBe(1);
+
+				const loaded = await readRollout(rolloutId);
+				expect(loaded?.members[0]).toMatchObject({
+					state: 'done',
+					message: 'came back late',
+					outcome: 'applied',
+					settledAt: SETTLED_AT,
+				});
+				// The rollout's own status is a record of the action and is left as it was.
+				expect(loaded?.rollout.status).toBe('completed');
+			});
+
+			it('waits for an advance pass whose give-up is not committed yet, then corrects it', async () => {
+				// The review's race: the pass writes the member `failed` under the rollout lock,
+				// and a come-back settles the run before that pass commits. A correction that
+				// looked for the give-up before taking the lock would see nothing and return 0.
+				const created = await createRollout({
+					requestedByUserId: adaId,
+					scope: 'owner',
+					target: 'main',
+					waveSize: 1,
+					workerIds: [adaWorkerId],
+				});
+				const rolloutId = created.rollout.id;
+				await advanceUnderRolloutLock(rolloutId, async (_loaded, write) => {
+					await write.setMember(adaWorkerId, {
+						state: 'verifying',
+						requestId: REQUEST_ID,
+						outcome: 'applied',
+					});
+				});
+
+				let release!: () => void;
+				const held = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				let markGivenUp!: () => void;
+				const givenUp = new Promise<void>((resolve) => {
+					markGivenUp = resolve;
+				});
+				const pass = advanceUnderRolloutLock(rolloutId, async (_loaded, write) => {
+					await write.setMember(adaWorkerId, { state: 'failed', message: GAVE_UP });
+					markGivenUp();
+					await held;
+				});
+				await givenUp;
+
+				let settled = false;
+				const correction = reviseAbandonedMembers(REQUEST_ID, GAVE_UP, {
+					state: 'done',
+					message: 'came back late',
+					settledAt: SETTLED_AT,
+				}).finally(() => {
+					settled = true;
+				});
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				expect(settled).toBe(false);
+
+				release();
+				await pass;
+				expect(await correction).toBe(1);
+				expect((await readRollout(rolloutId))?.members[0]).toMatchObject({
+					state: 'done',
+					message: 'came back late',
+				});
+			});
+
+			it('leaves a member that failed for another reason, or for another request, alone', async () => {
+				const otherReason = await givenAbandoned('npm ci failed');
+
+				expect(await reviseAbandonedMembers(REQUEST_ID, GAVE_UP, { state: 'done' })).toBe(0);
+				expect(
+					await reviseAbandonedMembers('66666666-6666-4666-8666-666666666666', GAVE_UP, {
+						state: 'done',
+					}),
+				).toBe(0);
+				expect((await readRollout(otherReason))?.members[0].state).toBe('failed');
 			});
 		});
 	},

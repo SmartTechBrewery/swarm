@@ -36,6 +36,17 @@ const { followInstallationVersionIfDue } = vi.hoisted(() => ({
 }));
 vi.mock('@/api/worker-follow-installation.js', () => ({ followInstallationVersionIfDue }));
 
+// Settling a worker-update run on the machine coming back (issue #1510) is its own
+// module's to decide; here it only rides the same triggers.
+const { confirmWorkerUpdateComeBack, giveUpOnSilentWorkerUpdates } = vi.hoisted(() => ({
+	confirmWorkerUpdateComeBack: vi.fn<(workerId: string) => Promise<void>>(),
+	giveUpOnSilentWorkerUpdates: vi.fn<() => Promise<void>>(),
+}));
+vi.mock('@/api/worker-update-come-back.js', () => ({
+	confirmWorkerUpdateComeBack,
+	giveUpOnSilentWorkerUpdates,
+}));
+
 const {
 	findAdvanceableInstallationRollout,
 	listAdvanceableRollouts,
@@ -113,6 +124,8 @@ beforeEach(() => {
 	findAdvanceableInstallationRollout.mockResolvedValue(undefined);
 	advanceRollout.mockImplementation(async (id) => makeView(makeRollout({ id })));
 	followInstallationVersionIfDue.mockResolvedValue(undefined);
+	confirmWorkerUpdateComeBack.mockResolvedValue(undefined);
+	giveUpOnSilentWorkerUpdates.mockResolvedValue(undefined);
 });
 
 describe('advanceRolloutForWorker', () => {
@@ -237,6 +250,29 @@ describe('advanceWorkerRollout', () => {
 		await vi.waitFor(() => expect(advanceRollout).toHaveBeenCalledWith(ROLLOUT_ID));
 	});
 
+	// Issue #1510 — a reconnect is also what settles this machine's update run, rollout
+	// or none, and a failing rollout must not keep it from doing so.
+	it('settles the machine’s update runs on the same event, independently of the rollout', async () => {
+		advanceRollout.mockRejectedValue(new Error('database is down'));
+		const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+		advanceWorkerRollout(WORKER_ID);
+
+		await vi.waitFor(() => expect(confirmWorkerUpdateComeBack).toHaveBeenCalledWith(WORKER_ID));
+		warnSpy.mockRestore();
+	});
+
+	it('catches and logs a failed run settlement rather than rethrowing it', async () => {
+		const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+		confirmWorkerUpdateComeBack.mockRejectedValue(new Error('database is down'));
+
+		expect(() => advanceWorkerRollout(WORKER_ID)).not.toThrow();
+
+		await vi.waitFor(() => expect(warnSpy).toHaveBeenCalled());
+		await vi.waitFor(() => expect(advanceRollout).toHaveBeenCalledWith(ROLLOUT_ID));
+		warnSpy.mockRestore();
+	});
+
 	it('catches and logs a failed advance rather than rethrowing it', async () => {
 		const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
 		advanceRollout.mockRejectedValue(new Error('database is down'));
@@ -337,11 +373,16 @@ describe('startRolloutAdvanceTicker', () => {
 		followInstallationVersionIfDue.mockImplementation(async () => {
 			order.push('follow');
 		});
+		// Issue #1510 — the give-up on silent machines sits between the two, after the
+		// advance, so a rollout giving up on the same machine carries its verdict first.
+		giveUpOnSilentWorkerUpdates.mockImplementation(async () => {
+			order.push('give-up');
+		});
 		const ticker = startRolloutAdvanceTicker();
 
 		await vi.advanceTimersByTimeAsync(ROLLOUT_ADVANCE_TICK_MS);
 
-		expect(order).toEqual(['advance', 'follow']);
+		expect(order).toEqual(['advance', 'give-up', 'follow']);
 		expect(followInstallationVersionIfDue).toHaveBeenCalledWith(startedAt);
 		ticker.close();
 	});

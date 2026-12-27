@@ -1335,6 +1335,32 @@ describe('RunDetailHeader for a maintenance run (issue #974)', () => {
 		expect(screen.queryByRole('button', { name: /terminate/i })).toBeNull();
 	});
 
+	// Issue #1510 — the machine reported `applied` before it restarted, so the run is
+	// open until it comes back; the header says that in the Runs list's own word.
+	it('says a machine that applied is restarting, not yet updated', () => {
+		renderHeader(makeMaintenanceRun({ status: 'running', maintenanceOutcome: 'restarting' }));
+
+		expect(screen.getByRole('heading', { name: /^restarting$/i })).toBeDefined();
+		expect(screen.getByText(/studio-mac applied the update to/i)).toBeDefined();
+		expect(screen.getByText(/not complete until it comes back on that build/i)).toBeDefined();
+		expect(screen.queryByRole('heading', { name: /update in progress/i })).toBeNull();
+	});
+
+	it('heads a run given up on "Never came back", not "Update failed"', () => {
+		renderHeader(
+			makeMaintenanceRun({
+				status: 'failed',
+				maintenanceOutcome: 'never-came-back',
+				error:
+					'The machine applied the update and never came back within 2 minutes, so whether it now runs main is unknown.',
+			}),
+		);
+
+		expect(screen.getByRole('heading', { name: /^never came back$/i })).toBeDefined();
+		expect(screen.queryByRole('heading', { name: /update failed/i })).toBeNull();
+		expect(screen.getByText(/whether it now runs main is unknown/i)).toBeDefined();
+	});
+
 	it('still offers Terminate for an otherwise identical running pipeline run', () => {
 		renderHeader(makeReviewRun({ status: 'running', phase: 'implementation' }));
 
