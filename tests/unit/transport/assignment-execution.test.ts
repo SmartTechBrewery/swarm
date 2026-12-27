@@ -1907,6 +1907,27 @@ describe('runAssignmentDbFree', () => {
 		expect(delivered).toBe('https://github.com/o/r/pull/7');
 	});
 
+	// Issue #1508: what the previous attempt deferred on reaches the gated phase, so a
+	// re-check that cannot read the blockers stays held on them instead of proceeding.
+	it('hands the phase the blockers its previous attempt deferred on', async () => {
+		const sink = recordingSink();
+		let held: AssignedPhaseInputs['heldOnDependencies'];
+		const runPhase = vi.fn(async (inputs: AssignedPhaseInputs) => {
+			held = inputs.heldOnDependencies;
+			return { agent: agentResult() };
+		});
+		const blockers = [{ reference: '#1041', url: 'https://github.com/o/r/issues/1041' }];
+		await runAssignmentDbFree(
+			buildTaskAssignment(
+				createMockTaskAssignmentInput({ phase: 'implementation', heldOnDependencies: blockers }),
+			),
+			sink,
+			{ ...RUN_OPTIONS, deps: depsWith(runPhase) },
+		);
+
+		expect(held).toEqual(blockers);
+	});
+
 	it('routes a timed-out run through the failure path even when it exited 0', async () => {
 		const sink = recordingSink();
 		const runPhase = vi.fn(async () => ({

@@ -112,6 +112,11 @@ export interface BuildTaskAssignmentInput {
 	 */
 	deliveredPullRequestUrl?: string;
 	/**
+	 * planning / implementation: the blockers the dispatch's previous attempt deferred
+	 * on (issue #1508), read off the job payload's `dependencyBlockers` by the caller.
+	 */
+	heldOnDependencies?: readonly { reference: string; url: string }[];
+	/**
 	 * The selected worker's own operator SCM credential for this project's provider,
 	 * resolved by the caller from the per-`(worker, provider)` store
 	 * (`requireWorkerScmCredential`, `../identity/worker-scm-credential.ts`).
@@ -187,6 +192,7 @@ export function buildTaskAssignment(input: BuildTaskAssignmentInput): TaskAssign
 		taskBranch: input.taskBranch,
 		commitSubject: input.commitSubject,
 		deliveredPullRequestUrl: input.deliveredPullRequestUrl,
+		heldOnDependencies: input.heldOnDependencies,
 		operatorCredential: input.operatorCredential,
 		swarmMcp: input.swarmMcp,
 	};

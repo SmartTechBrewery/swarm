@@ -152,7 +152,10 @@ import {
 	resolveMaxContinuationsWithoutProgress,
 	tryReadCheckpoint,
 } from '../pipeline/checkpoint.js';
-import { DependencyBlockedError } from '../pipeline/dependency-guard.js';
+import {
+	DependencyBlockedError,
+	type HeldDependencyBlocker,
+} from '../pipeline/dependency-guard.js';
 import type { ScheduleFollowUpReview } from '../pipeline/follow-up-review.js';
 import { runImplementationPhase } from '../pipeline/implementation.js';
 import { phaseLabel } from '../pipeline/phase-label.js';
@@ -3165,6 +3168,12 @@ export interface AssignedPhaseInputs {
 	 * delivered pull request no longer open makes this attempt start afresh.
 	 */
 	deliveredPullRequestUrl?: string;
+	/**
+	 * planning / implementation: the blockers this dispatch's previous attempt deferred
+	 * on, from the job payload's `dependencyBlockers` — a re-check that cannot read the
+	 * item's blockers stays held on these (issue #1508).
+	 */
+	heldOnDependencies?: readonly HeldDependencyBlocker[];
 	/** PR-driven phases (review / respond-to-* / resolve-conflicts). */
 	prNumber?: string;
 	prBranch?: string;
@@ -3295,6 +3304,7 @@ export async function runAssignedPhase(inputs: AssignedPhaseInputs): Promise<Pha
 				autoSplit: project.pipeline?.planning?.autoSplit,
 				maxConcerns: project.pipeline?.planning?.maxConcerns,
 				verifyPlan: project.pipeline?.planning?.verifyPlan,
+				heldOnDependencies: inputs.heldOnDependencies,
 				timeoutMs,
 				signal,
 				// The run-row id anchors the plan comment's per-delivery idempotency
@@ -3326,6 +3336,7 @@ export async function runAssignedPhase(inputs: AssignedPhaseInputs): Promise<Pha
 				commitSubject: inputs.commitSubject,
 				onCommitSubjectNamed: inputs.onCommitSubjectNamed,
 				deliveredPullRequestUrl: inputs.deliveredPullRequestUrl,
+				heldOnDependencies: inputs.heldOnDependencies,
 				// Identifies this attempt to the provision-time collision gate, so a
 				// lease left behind by a crashed run is recognised as an orphan instead
 				// of wedging this one as `live-leased` (issue #427). Every phase below

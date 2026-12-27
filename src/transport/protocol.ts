@@ -454,6 +454,16 @@ export const TaskAssignmentSchema = z.object({
 	 */
 	deliveredPullRequestUrl: z.string().min(1).optional(),
 	/**
+	 * planning / implementation: the blockers this dispatch's previous attempt deferred
+	 * on (issue #1508) — the job payload's `dependencyBlockers`, which the worker has
+	 * no queue to read. A dependency re-check that cannot read the item's blockers
+	 * stays held on these instead of proceeding (`findGatingBlockers`). Additive in
+	 * both directions like {@link taskBranch}, so the protocol version is not bumped:
+	 * an older router omits it and a failed re-check proceeds as it always did; an
+	 * older worker ignores it.
+	 */
+	heldOnDependencies: z.array(z.object({ reference: z.string(), url: z.string() })).optional(),
+	/**
 	 * The **worker operator's own** SCM credential for the provider this project runs
 	 * on, resolved control-plane side per `(worker, project.scm)` from the durable
 	 * store (issue #765) — the identity the phase's commits, push, pull request and

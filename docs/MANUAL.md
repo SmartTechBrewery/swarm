@@ -535,7 +535,8 @@ which rides the routes Implementation's already uses — plus creating a split's
 sibling cards, recording the dependency edges between them, carrying the split item's own
 dependents forward onto every phase it produced (issue #890 — the same dependent
 read, plus Respond-to-review's card lookup to resolve a dependent that carries no
-board id), re-scoping the parent, labelling what finished, and finding its own
+board id), handing every child the split item's own open blockers (issue #1508 —
+the same blocker read and card lookup), re-scoping the parent, labelling what finished, and finding its own
 plan comment on a retry) rides five more
 PM delivery routes, while its agent run, plan file, and scope gate stay
 worker-side; a split interrupted partway resumes from a per-child marker rather

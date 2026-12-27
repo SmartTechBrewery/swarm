@@ -141,6 +141,31 @@ async function withoutCyclicBlockers(
 }
 
 /**
+ * A blocker a dispatch's previous attempt deferred on, as the job payload carries it
+ * (`SwarmJob.dependencyBlockers`, issue #1087) — a reference and a link, no state.
+ */
+export interface HeldDependencyBlocker {
+	reference: string;
+	url: string;
+}
+
+/**
+ * A {@link HeldDependencyBlocker} as a gating blocker, for a re-check that could not
+ * read the real ones (issue #1508). It was a recorded relationship when the previous
+ * attempt deferred on it, and nothing has read it since, so it is still treated as
+ * an open one; its title says why no fresher detail is shown.
+ */
+function toHeldBlocker(held: HeldDependencyBlocker): WorkItemBlocker {
+	return {
+		reference: held.reference,
+		url: held.url,
+		title: 'could not be re-read; still treated as open',
+		open: true,
+		source: 'dependency',
+	};
+}
+
+/**
  * The still-open prerequisites that **gate** `workItem`, or `[]` when nothing
  * does. Prose-only prerequisites are surfaced (logged and posted on the item) as a
  * side effect and deliberately left out of the returned list, so a caller cannot
@@ -154,6 +179,15 @@ async function withoutCyclicBlockers(
  * relationship plus the human-readable comment are the durable guards; this is
  * the automated convenience on top.
  *
+ * **Except for a dispatch already known to be blocked** (issue #1508). `heldOn` is
+ * what the dispatch's previous attempt deferred on — the job payload's
+ * `dependencyBlockers`, recorded by that deferral. When a re-check of such a
+ * dispatch cannot read the blockers, nothing has shown that those prerequisites
+ * closed, so the run stays held on them instead of proceeding: one failed read
+ * after fifteen deferrals let a split proceed on a card whose four blockers were
+ * all still open. Only a *successful* read that finds none open releases it. A
+ * first check (no `heldOn`) keeps the fail-open rule above.
+ *
  * **A provider that declares `supportsDependencies: false` gates on nothing, and
  * that is unchanged by issue #643.** The capability check below short-circuits
  * before `listBlockers` is ever called, so such a provider (Trello today) never
@@ -166,15 +200,24 @@ async function withoutCyclicBlockers(
 export async function findGatingBlockers(
 	pm: PMProvider,
 	workItem: WorkItem,
+	heldOn: readonly HeldDependencyBlocker[] = [],
 ): Promise<WorkItemBlocker[]> {
 	if (!pm.supportsDependencies) return [];
 	let classified: ClassifiedBlockers;
 	try {
 		classified = await classifyOpenBlockers(pm, workItem.id);
 	} catch (err) {
+		const error = err instanceof Error ? err.message : String(err);
+		if (heldOn.length > 0) {
+			logger.warn(
+				'Dependency gate: could not read blockers; staying held on the ones the previous attempt deferred on',
+				{ workItemId: workItem.id, blockers: heldOn.map((b) => b.reference), error },
+			);
+			return heldOn.map(toHeldBlocker);
+		}
 		logger.warn('Dependency gate: could not read blockers; proceeding without gating', {
 			workItemId: workItem.id,
-			error: err instanceof Error ? err.message : String(err),
+			error,
 		});
 		return [];
 	}
@@ -228,12 +271,16 @@ export async function classifyOpenBlockers(
  * implementation publishes a plan that is stale from the moment it is written —
  * the same out-of-order-work failure, one phase earlier. The pairing lives here
  * rather than being copied per phase so the two can never drift.
+ *
+ * `heldOn` is what the dispatch's previous attempt deferred on, if it did — see
+ * {@link findGatingBlockers} for why a failed re-check then keeps the run held.
  */
 export async function assertDependenciesSatisfied(
 	pm: PMProvider,
 	workItem: WorkItem,
+	heldOn?: readonly HeldDependencyBlocker[],
 ): Promise<void> {
-	const gatingBlockers = await findGatingBlockers(pm, workItem);
+	const gatingBlockers = await findGatingBlockers(pm, workItem, heldOn);
 	if (gatingBlockers.length > 0) {
 		throw new DependencyBlockedError(workItem, gatingBlockers);
 	}

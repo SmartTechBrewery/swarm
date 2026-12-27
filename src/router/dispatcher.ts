@@ -879,6 +879,20 @@ async function resolveAssignmentCredentials(
 }
 
 /**
+ * What the dispatch's previous attempt deferred on, for the two gated phases (issue
+ * #1508): the job payload's `dependencyBlockers`, which a dependency wait records and
+ * every other deferral drops. Handed to the worker so a re-check that cannot read the
+ * item's blockers stays held on these rather than reading the failure as "nothing
+ * blocks it". `undefined` for every other phase, which runs no dependency gate.
+ */
+function heldOnDependenciesFor(
+	phase: string,
+	job: SwarmJob,
+): SwarmJob['dependencyBlockers'] | undefined {
+	return phase === 'planning' || phase === 'implementation' ? job.dependencyBlockers : undefined;
+}
+
+/**
  * The control-plane `executePhase`: compose the assignment server-side, push it to
  * the selected worker, and await the worker's terminal result. Everything around
  * this — run-row lifecycle, dispatch settle, self-enqueue, merge automation — is
@@ -976,6 +990,10 @@ async function pushAndAwaitResult(context: DispatchPhaseContext): Promise<PhaseR
 		// interrupted one.
 		deliveredPullRequestUrl:
 			trigger.phase === 'implementation' ? job.deliveredPullRequestUrl : undefined,
+		// What the previous attempt deferred on, when it was a dependency wait (issue
+		// #1508): the two gated phases stay held on these if a re-check cannot read the
+		// item's blockers, instead of reading the failure as "nothing blocks it".
+		heldOnDependencies: heldOnDependenciesFor(trigger.phase, job),
 		operatorCredential,
 		swarmMcp,
 	});
