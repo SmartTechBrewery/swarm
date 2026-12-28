@@ -875,6 +875,21 @@ describe('repairSessionId (issue #865)', () => {
 		for (const cli of ['claude', 'codex', 'antigravity'] as const)
 			expect(repairSessionId(cli, mockAgentResult(undefined), session, true)).toBe('prior-19');
 	});
+
+	// Issue #1512: a delivery retry skips the agent, so the id it was assigned never
+	// started a session — `claude --resume <it>` is refused with "No conversation found".
+	it('withholds the assigned id from every CLI when no agent ran', () => {
+		for (const cli of ['claude', 'codex', 'antigravity'] as const)
+			expect(
+				repairSessionId(cli, mockAgentResult(undefined), session, false, false),
+			).toBeUndefined();
+	});
+
+	it('still resumes the session this phase resumed with when no agent ran', () => {
+		expect(repairSessionId('claude', mockAgentResult(undefined), session, true, false)).toBe(
+			'prior-19',
+		);
+	});
 });
 
 describe('canResumeSessionOnRetry (issue #1266)', () => {

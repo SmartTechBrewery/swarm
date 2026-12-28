@@ -556,6 +556,13 @@ export function sessionRunArgs(
  * it does not continue the review, it kills the pass: `codex exec resume` exits
  * 1 on "no rollout found for thread id" without reaching the model (issue #865).
  *
+ * The assigned id is only a session at all if an agent was started with it.
+ * `agentRan: false` — the phase skipped its agent for a delivery resume
+ * (`resumedDeliveryAgent`, `src/scm/delivery.ts`) — rules it out on every CLI: a delivery retry
+ * mints a fresh id it then never uses, so offering it made Claude refuse the
+ * Resolve-conflicts re-merge pass with "No conversation found" on every retry
+ * until the run failed (issue #1512).
+ *
  * `undefined` therefore means "run the pass, but do not resume": the hand-off to
  * repair and the checkout its evidence came from are both still on disk, so the
  * pass is not wasted, and a fresh session is strictly better than a resume
@@ -566,10 +573,11 @@ export function repairSessionId(
 	agent: AgentCliResult,
 	session: PhaseSessionOptions,
 	resumed: boolean,
+	agentRan = true,
 ): string | undefined {
 	if (agent.sessionId) return agent.sessionId;
 	if (resumed) return session.resumeSessionId;
-	return acceptsAssignedSessionId(cli) ? session.sessionId : undefined;
+	return agentRan && acceptsAssignedSessionId(cli) ? session.sessionId : undefined;
 }
 
 /**

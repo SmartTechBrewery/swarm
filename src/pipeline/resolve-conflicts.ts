@@ -753,7 +753,15 @@ export async function runResolveConflictsPhase(
 			cli,
 			model,
 			reasoning,
-			resumeSessionId: repairSessionId(cli, agent, { sessionId, resumeSessionId }, resumed),
+			// A delivery resume ran no agent, so the id it was assigned names no session
+			// a catch-up re-merge pass could resume (issue #1512).
+			resumeSessionId: repairSessionId(
+				cli,
+				agent,
+				{ sessionId, resumeSessionId },
+				resumed,
+				!shouldResumeDelivery,
+			),
 			taskId,
 			prNumber,
 			prBranch,
