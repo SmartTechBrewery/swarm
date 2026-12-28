@@ -314,13 +314,129 @@ describe('runAgentCli', () => {
 			expect(spawnMock).toHaveBeenCalledTimes(1);
 		});
 
-		it('does not retry a claude resume', async () => {
+		it("does not retry a claude resume on codex's refusal line", async () => {
 			const promise = runAgentCli(
 				createMockRunAgentCliOptions({ cli: 'claude', resumeSessionId: 'session-1', args: ['go'] }),
 			);
 			lastChild().stderr.emit('data', NO_ROLLOUT);
 			lastChild().emit('close', 1, null);
 			await promise;
+			expect(spawnMock).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	describe('a claude resume refused for want of the conversation (issue #1512)', () => {
+		const NEVER_CREATED = 'cc0b661d-22f9-4815-8d76-a1caed2f5578';
+		// Observed verbatim from claude 2.1.335 asked to resume an id it never stored.
+		const NO_CONVERSATION = `No conversation found with session ID: ${NEVER_CREATED}\n`;
+		const REFUSED_RESULT = `${JSON.stringify({
+			type: 'result',
+			subtype: 'error_during_execution',
+			is_error: true,
+			num_turns: 0,
+			session_id: NEVER_CREATED,
+			errors: [`No conversation found with session ID: ${NEVER_CREATED}`],
+			startup_failure_reason: 'resume_target_not_found',
+		})}\n`;
+
+		it('starts a fresh session in the same call and reports its result', async () => {
+			const promise = runAgentCli(
+				createMockRunAgentCliOptions({
+					cli: 'claude',
+					resumeSessionId: NEVER_CREATED,
+					args: ['merge the base again'],
+				}),
+			);
+			const refused = await spawnedChild(0);
+			refused.stdout.emit('data', REFUSED_RESULT);
+			refused.stderr.emit('data', NO_CONVERSATION);
+			refused.emit('close', 1, null);
+			const fresh = await spawnedChild(1);
+			fresh.stdout.emit(
+				'data',
+				`${JSON.stringify({ type: 'result', subtype: 'success', result: 'done', session_id: 'session-new' })}\n`,
+			);
+			fresh.emit('close', 0, null);
+			const result = await promise;
+
+			expect(spawnMock).toHaveBeenCalledTimes(2);
+			expect(spawnMock.mock.calls[0][1]).toContain('--resume');
+			const freshArgs = spawnMock.mock.calls[1][1] as string[];
+			expect(freshArgs).not.toContain('--resume');
+			expect(freshArgs).not.toContain(NEVER_CREATED);
+			expect(freshArgs.at(-1)).toBe('merge the base again');
+			expect(result.exitCode).toBe(0);
+			expect(result.sessionId).toBe('session-new');
+		});
+
+		it('does not retry a fresh claude run that prints the same line', async () => {
+			const promise = runAgentCli(createMockRunAgentCliOptions({ cli: 'claude', args: ['go'] }));
+			lastChild().stderr.emit('data', NO_CONVERSATION);
+			lastChild().emit('close', 1, null);
+			const result = await promise;
+			expect(spawnMock).toHaveBeenCalledTimes(1);
+			expect(result.exitCode).toBe(1);
+		});
+
+		it('does not retry a claude resume that failed for another reason', async () => {
+			const promise = runAgentCli(
+				createMockRunAgentCliOptions({ cli: 'claude', resumeSessionId: 'session-1', args: ['go'] }),
+			);
+			lastChild().stderr.emit('data', 'boom\n');
+			lastChild().emit('close', 1, null);
+			await promise;
+			expect(spawnMock).toHaveBeenCalledTimes(1);
+		});
+
+		it('does not retry a claude resume whose agent merely quoted the line', async () => {
+			const promise = runAgentCli(
+				createMockRunAgentCliOptions({ cli: 'claude', resumeSessionId: 'session-1', args: ['go'] }),
+			);
+			lastChild().stdout.emit('data', NO_CONVERSATION);
+			lastChild().emit('close', 1, null);
+			await promise;
+			expect(spawnMock).toHaveBeenCalledTimes(1);
+		});
+
+		it('does not retry a timed-out claude resume', async () => {
+			vi.useFakeTimers();
+			try {
+				const promise = runAgentCli(
+					createMockRunAgentCliOptions({
+						cli: 'claude',
+						resumeSessionId: 'session-1',
+						args: ['go'],
+						timeoutMs: 1_000,
+					}),
+				);
+				const child = await spawnedChild(0);
+				child.stderr.emit('data', NO_CONVERSATION);
+				await vi.advanceTimersByTimeAsync(1_000);
+				child.emit('close', null, 'SIGTERM');
+				const result = await promise;
+				expect(result.timedOut).toBe(true);
+				expect(spawnMock).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('does not retry a cancelled claude resume', async () => {
+			const controller = new AbortController();
+			const promise = runAgentCli(
+				createMockRunAgentCliOptions({
+					cli: 'claude',
+					resumeSessionId: 'session-1',
+					args: ['go'],
+					signal: controller.signal,
+				}),
+			);
+			const child = await spawnedChild(0);
+			child.stderr.emit('data', NO_CONVERSATION);
+			controller.abort();
+			child.emit('close', null, 'SIGTERM');
+			const result = await promise;
+			expect(result.aborted).toBe(true);
 			expect(spawnMock).toHaveBeenCalledTimes(1);
 		});
 	});

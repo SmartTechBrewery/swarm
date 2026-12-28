@@ -718,6 +718,74 @@ describe('resolve-conflicts when the base advances mid-run', () => {
 	);
 });
 
+describe('a retried delivery whose base advanced again (issue #1512)', () => {
+	// The incident: the re-merge pass timed out, the delivery was deferred, and every
+	// retry — which skips the agent and is assigned a fresh, never-used session id —
+	// ran its catch-up pass as `claude --resume <that id>`, refused with "No
+	// conversation found" until the retry budget ran out.
+	it(
+		'runs the catch-up pass fresh on claude and delivers on top of the prepared merge',
+		async () => {
+			const { worktreePath, seed, headSha, baseSha } = makeConflictedCheckout();
+			const first = makeOptions(worktreePath, headSha, baseSha);
+			let passes = 0;
+			first.runAgent = vi.fn(async () => {
+				passes += 1;
+				if (passes === 1) {
+					stageResolution(worktreePath, 'resolved by hand\n');
+					advanceBase(seed, 'main moved on again\n');
+					return agentResult();
+				}
+				// The re-merge pass is killed at the phase's wall clock.
+				return { ...agentResult(), exitCode: null, signal: 'SIGTERM', timedOut: true };
+			});
+
+			const deferred = await runResolveConflictsPhase(first).catch((e) => e);
+			expect(deferred).toBeInstanceOf(DeliveryDeferredError);
+			expect(first.preserve).toHaveBeenCalledTimes(1);
+			const preparedMerge = git(worktreePath, 'rev-parse', 'HEAD').trim();
+			expect(git(worktreePath, 'show', `${preparedMerge}:conflict.txt`)).toBe('resolved by hand\n');
+
+			// Meanwhile the base moves again, and the retry is a delivery resume.
+			const advancedTo = advanceBase(seed, 'main moved on a third time\n');
+			const retry = {
+				...makeOptions(worktreePath, headSha, baseSha),
+				cli: 'claude' as const,
+				resumeDelivery: true,
+				sessionId: 'assigned-on-retry-never-started',
+			};
+			retry.runAgent = vi.fn(async () => {
+				mergeAdvancedBase(worktreePath, 'resolved against the newest main\n');
+				return { ...agentResult(), sessionId: 'fresh-remerge-session' };
+			});
+
+			const { outcome } = await runResolveConflictsPhase(retry);
+
+			expect(outcome.status).toBe('resolved');
+			// The main agent is skipped; the one pass is the catch-up, and it starts fresh.
+			expect(retry.runAgent).toHaveBeenCalledTimes(1);
+			const [pass] = retry.runAgent.mock.calls[0] as unknown as [
+				{ resumeSessionId?: string; sessionId?: string },
+			];
+			expect(pass.resumeSessionId).toBeUndefined();
+			// The prepared merge survives and is what the catch-up builds on.
+			expect(git(worktreePath, 'rev-parse', `${outcome.mergeCommitSha}^1`).trim()).toBe(
+				preparedMerge,
+			);
+			expect(() =>
+				git(worktreePath, 'merge-base', '--is-ancestor', advancedTo, outcome.mergeCommitSha),
+			).not.toThrow();
+			expect(retry.pushBranch).toHaveBeenCalledWith(
+				worktreePath,
+				PR_BRANCH,
+				outcome.mergeCommitSha,
+			);
+			expect(retry.postComment).toHaveBeenCalledTimes(1);
+		},
+		RACE_CASE_TIMEOUT_MS,
+	);
+});
+
 /**
  * A bare `origin` with a PR branch one commit ahead of an older `main`, a `main`
  * that has since moved on, and a clean checkout of the PR branch at its tip — the

@@ -773,8 +773,8 @@ function buildSessionArgs(
  *
  * The asymmetry itself is expressed above; this is the read side, for a caller
  * deciding whether an *assigned* id is a usable resume handle at all. A refused
- * Codex resume that slips through anyway falls back to a fresh session inside
- * {@link runAgentCli} (issue #1266).
+ * resume that slips through anyway — Codex's (issue #1266) or Claude's (issue
+ * #1512) — falls back to a fresh session inside {@link runAgentCli}.
  * `buildSessionArgs` keeps its own branching, so a fourth CLI still has to state
  * its resume shape there rather than inherit one from here.
  */
@@ -820,38 +820,60 @@ async function resolveAntigravityArgs(
 const CODEX_NO_ROLLOUT = /no rollout found for thread id/i;
 
 /**
- * Whether a run was a Codex resume that Codex refused for want of a rollout —
+ * Claude's twin of {@link CODEX_NO_ROLLOUT}: what `claude -p --resume <id>` prints
+ * on stderr for a session it has never stored — most often an id SWARM assigned to
+ * an agent it then never started (a delivery retry's re-merge pass, issue #1512).
+ * Observed verbatim on 2.1.335: `No conversation found with session ID: <id>`, exit
+ * 1 with no model turn; the terminal `result` record says only
+ * `error_during_execution`, which is why the run headline read "no detail reported".
+ */
+const CLAUDE_NO_CONVERSATION = /No conversation found with session ID/i;
+
+/** Each self-reporting CLI's refused-resume line, matched against its own stderr only. */
+const REFUSED_RESUME: Partial<Record<AgentCli, RegExp>> = {
+	codex: CODEX_NO_ROLLOUT,
+	claude: CLAUDE_NO_CONVERSATION,
+};
+
+/**
+ * Whether a run was a resume the CLI refused because it holds no such session —
  * the one failure {@link runAgentCli} answers by starting a fresh session rather
  * than reporting it. Only a genuine exit of its own counts: a timed-out or
- * aborted run stopped for SWARM's reasons, not Codex's.
+ * aborted run stopped for SWARM's reasons, not the CLI's. The line is matched on
+ * **stderr** alone, so an agent quoting it in its own transcript never triggers a
+ * second run.
  */
-function isRefusedCodexResume(options: RunAgentCliOptions, result: AgentCliResult): boolean {
+function isRefusedResume(options: RunAgentCliOptions, result: AgentCliResult): boolean {
+	const refusal = REFUSED_RESUME[result.cli];
 	return (
-		result.cli === 'codex' &&
+		refusal !== undefined &&
 		options.resumeSessionId !== undefined &&
 		!result.timedOut &&
 		!result.aborted &&
 		options.signal?.aborted !== true &&
 		result.exitCode !== 0 &&
-		CODEX_NO_ROLLOUT.test(result.stderr)
+		refusal.test(result.stderr)
 	);
 }
 
 /**
- * Run an agent CLI to completion. A Codex resume refused with "no rollout found"
- * (see {@link CODEX_NO_ROLLOUT}) is retried once, in the same call, as a fresh
- * session: the checkout and the phase prompt are both still there, so a fresh turn
- * is strictly better than a terminal failure that drops the dispatch (issue #1266).
- * The fresh run reports Codex's own newly minted thread, which is what a later
- * resume then uses.
+ * Run an agent CLI to completion. A resume the CLI refused for want of the session
+ * (Codex's "no rollout found", issue #1266; Claude's "No conversation found", issue
+ * #1512) is retried once, in the same call, as a fresh session: the checkout and the
+ * phase prompt are both still there, so a fresh turn is strictly better than a
+ * failure that would be deferred into the same refusal again. The fresh run reports
+ * the CLI's own session, which is what a later resume then uses.
  */
 export async function runAgentCli(options: RunAgentCliOptions): Promise<AgentCliResult> {
 	const result = await runAgentCliOnce(options);
-	if (!isRefusedCodexResume(options, result)) return result;
-	logger.warn('codex refused to resume a thread it has no rollout for; starting a fresh session', {
-		...options.logContext,
-		resumeSessionId: options.resumeSessionId,
-	});
+	if (!isRefusedResume(options, result)) return result;
+	logger.warn(
+		`${options.cli} refused to resume a session it does not hold; starting a fresh session`,
+		{
+			...options.logContext,
+			resumeSessionId: options.resumeSessionId,
+		},
+	);
 	return runAgentCliOnce({ ...options, resumeSessionId: undefined });
 }
 
